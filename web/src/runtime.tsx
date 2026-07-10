@@ -1,0 +1,514 @@
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import {
+  useExternalStoreRuntime,
+  type AppendMessage,
+  type ThreadMessageLike,
+} from "@assistant-ui/react";
+import {
+  streamChat,
+  submitConsent,
+  loadConversation,
+  listConversations,
+  createConversation,
+  deleteConversation,
+  truncateConversation,
+} from "./api";
+import { createDocumentAttachmentAdapter } from "./attachments";
+import type { PendingConsent } from "./components/ConsentDialog";
+import type { RunPayload, StoredFileMeta, Trace } from "./types";
+
+// Our own message shape. assistant-ui renders these via convertMessage; the
+// rich NOIR payload rides along in metadata.custom and is read back by the
+// AssistantMessage component. Nothing here is re-transmitted anywhere.
+export interface UIMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  run?: RunPayload;
+  working?: boolean;
+  // Files attached to a user turn, rendered as ChatGPT-style chips above the
+  // message text. Display metadata only; the bytes stay in the host-local store.
+  files?: StoredFileMeta[];
+  // Conversation this message belongs to — the preview base for its file chips.
+  convId?: string;
+  // Live ReAct-loop status shown by the waiting animation (e.g. "searching the
+  // web"). Local-only; never re-transmitted.
+  status?: string;
+  // Live reasoning trace accumulated across loop steps, shown behind the
+  // collapsed-by-default "Thinking" panel. Content-bearing but LOCAL DISPLAY
+  // ONLY (CLAUDE.md §2.4) — streamed over the localhost bridge like answer
+  // tokens, never re-transmitted.
+  reasoning?: string;
+  // Current loop-phase label ("Thinking", "Searching the web", …) — drives the
+  // Thinking panel's live shimmer label and the waiting indicator.
+  phase?: string;
+  // Wall-clock seconds the reasoning took, shown as "Thought for Ns" once the
+  // turn finishes. Local-only.
+  durationS?: number;
+}
+
+interface ThreadInfo {
+  id: string;
+  title: string;
+}
+
+// Bridges the composer auto-search toggle (rendered deep inside the assistant-ui
+// Thread) to the runtime state. Local-only; never re-transmitted.
+export interface AutoConsentCtx {
+  autoConsent: boolean;
+  setAutoConsent: (v: boolean) => void;
+}
+const AutoConsentContext = createContext<AutoConsentCtx>({
+  autoConsent: false,
+  setAutoConsent: () => {},
+});
+export const AutoConsentProvider = AutoConsentContext.Provider;
+export function useAutoConsent(): AutoConsentCtx {
+  return useContext(AutoConsentContext);
+}
+
+// Loop phase → human label for the live Thinking shimmer + waiting indicator.
+const PHASE_LABELS: Record<string, string> = {
+  decide: "Thinking",
+  search: "Searching the web",
+  read: "Reading results",
+  answer: "Answering",
+};
+
+function textOf(content: AppendMessage["content"]): string {
+  return content
+    .filter((p): p is { type: "text"; text: string } => p.type === "text")
+    .map((p) => p.text)
+    .join("\n")
+    .trim();
+}
+
+function convertMessage(m: UIMessage): ThreadMessageLike {
+  // While working we keep the text part empty so the final answer never
+  // inherits loading styling; the waiting animation reads `working`/`status`
+  // from metadata.custom and renders in the indicator slot.
+  const hasFiles = !!m.files?.length;
+  return {
+    id: m.id,
+    role: m.role,
+    content: [{ type: "text", text: m.working ? "" : m.content }],
+    metadata:
+      m.run || m.working || hasFiles || m.reasoning
+        ? {
+            custom: {
+              run: m.run,
+              working: m.working,
+              status: m.status,
+              reasoning: m.reasoning,
+              phase: m.phase,
+              durationS: m.durationS,
+              files: m.files,
+              convId: m.convId,
+            },
+          }
+        : undefined,
+  };
+}
+
+function turnToRun(meta: string, traces: Trace[], docChunks: RunPayload["doc_chunks"]): RunPayload {
+  return { meta, traces, doc_chunks: docChunks, gate_decisions: [] };
+}
+
+// Concatenate the per-step thinking traces into one trace for the Thinking
+// panel (live and on reload share this shape). Steps are blank-line separated.
+export function reasoningFromTraces(traces: Trace[]): string {
+  return traces
+    .map((t) => t.thinking?.trim())
+    .filter((t): t is string => !!t)
+    .join("\n\n");
+}
+
+export function useNoirRuntime(
+  onActivity: () => void,
+  filter = "",
+  activeProjectId: string | null = null,
+  // Called when the thread-list "+" starts a fresh chat, so App can leave a
+  // project-overview view and show the (blank) chat composer.
+  onNewThread: () => void = () => {},
+  // Called when a chat is opened from the sidebar's unfiled "Chats" list, so
+  // App can clear the active project scope (that list only holds unfiled chats).
+  onUnfiledThreadOpened: () => void = () => {},
+) {
+  const [messages, setMessages] = useState<UIMessage[]>([]);
+  const [isRunning, setIsRunning] = useState(false);
+  // The in-flight search-consent prompt (null when none). Rendered as a modal by
+  // App; resolving it POSTs back and unblocks the parked server episode.
+  const [pendingConsent, setPendingConsent] = useState<PendingConsent | null>(null);
+  // Composer auto-search toggle. When on, web searches are approved without the
+  // per-query consent dialog; the live ref lets runTask read the value at send
+  // time without a stale closure. Ticking "auto-consent" in the dialog also
+  // flips this on, keeping the toggle and the dialog in sync.
+  const [autoConsent, setAutoConsentState] = useState(false);
+  const autoConsentRef = useRef(false);
+  const setAutoConsent = useCallback((v: boolean) => {
+    autoConsentRef.current = v;
+    setAutoConsentState(v);
+  }, []);
+  const [threads, setThreads] = useState<ThreadInfo[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string | undefined>(undefined);
+  const convIdRef = useRef<string | null>(null);
+  // Abort handle for the in-flight stream (backs the composer Stop button).
+  const abortRef = useRef<AbortController | null>(null);
+  // Files uploaded via the composer "+" that haven't been bound to a turn yet.
+  // The attachment adapter pushes here on send; runTask drains it onto the
+  // outgoing user message (for inline chips) and forwards the IDs to /api/chat.
+  const pendingFilesRef = useRef<StoredFileMeta[]>([]);
+  const addPendingFile = useCallback((m: StoredFileMeta) => {
+    pendingFilesRef.current = [...pendingFilesRef.current, m];
+  }, []);
+  // Live mirror of `messages` so edit/regenerate callbacks read current state
+  // without going stale in their closures.
+  const messagesRef = useRef<UIMessage[]>(messages);
+  messagesRef.current = messages;
+
+  // The sidebar's bottom "Chats" list always shows unfiled conversations,
+  // ChatGPT-style; project chats render inside their project's slide-down in
+  // ProjectsSidebar instead. activeProjectId still scopes where NEW chats are
+  // filed.
+  const activeProjectRef = useRef<string | null>(activeProjectId);
+  activeProjectRef.current = activeProjectId;
+  const refreshThreads = useCallback(async () => {
+    const convs = await listConversations(null, true);
+    setThreads(convs.map((c) => ({ id: c.id, title: c.title })));
+  }, []);
+
+  useEffect(() => {
+    void refreshThreads();
+  }, [refreshThreads]);
+
+  // Ensure a conversation exists (creating an empty one in the active project on
+  // first need) so a file attached before the first message has somewhere to
+  // live and be indexed. Returns the conversation id.
+  // Reset to a blank composer (no active conversation). Used by the "new chat"
+  // control and when switching projects so a fresh chat lands in the right scope.
+  const newThread = useCallback(() => {
+    convIdRef.current = null;
+    setActiveThreadId(undefined);
+    setMessages([]);
+  }, []);
+
+  const ensureConversation = useCallback(async () => {
+    if (convIdRef.current) return convIdRef.current;
+    const conv = await createConversation(activeProjectRef.current);
+    convIdRef.current = conv.id;
+    setActiveThreadId(conv.id);
+    // Only unfiled chats live in the bottom list; project chats show up in the
+    // project's slide-down via the onActivity refresh.
+    if (!activeProjectRef.current) {
+      setThreads((prev) =>
+        prev.some((t) => t.id === conv.id)
+          ? prev
+          : [{ id: conv.id, title: conv.title }, ...prev],
+      );
+    }
+    return conv.id;
+  }, []);
+
+  const patchLast = useCallback((patch: Partial<UIMessage>) => {
+    setMessages((prev) => {
+      const next = prev.slice();
+      const i = next.length - 1;
+      next[i] = { ...next[i], ...patch };
+      return next;
+    });
+  }, []);
+
+  // Append the user turn + an assistant placeholder, then stream the answer.
+  // Shared by first-send, regenerate, and edit-resend; the caller is
+  // responsible for any rewind (truncation) that must happen first.
+  const runTask = useCallback(
+    async (task: string) => {
+      // Bind any composer-uploaded files to this user turn, then clear the queue.
+      const files = pendingFilesRef.current;
+      pendingFilesRef.current = [];
+      const fileIds = files.map((f) => f.id);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: "user",
+          content: task,
+          files: files.length ? files : undefined,
+          convId: convIdRef.current ?? undefined,
+        },
+        { id: crypto.randomUUID(), role: "assistant", content: "", working: true },
+      ]);
+      setIsRunning(true);
+
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+      let streamed = "";
+      // Live reasoning accumulates across loop steps regardless of whether the
+      // user has the Thinking panel open — so a mid-stream click reveals an
+      // already-populated, still-growing trace (never a re-fetch).
+      let reasoning = "";
+      let reasoningStep = -1;
+      let reasoningStart = 0; // wall-clock of the first reasoning token
+      try {
+        let gotFinal = false;
+        for await (const ev of streamChat(
+          task,
+          convIdRef.current,
+          ctrl.signal,
+          autoConsentRef.current,
+          activeProjectRef.current,
+          fileIds,
+        )) {
+          if (ev.type === "start") {
+            convIdRef.current = ev.conversation_id;
+            // Reflect the (possibly brand-new) thread as active immediately.
+            setActiveThreadId(ev.conversation_id);
+            if (!activeProjectRef.current) {
+              setThreads((prev) =>
+                prev.some((t) => t.id === ev.conversation_id)
+                  ? prev
+                  : [{ id: ev.conversation_id, title: task }, ...prev],
+              );
+            }
+          } else if (ev.type === "status") {
+            patchLast({ status: ev.text });
+          } else if (ev.type === "phase") {
+            const label = PHASE_LABELS[ev.phase] ?? "Thinking";
+            patchLast({ phase: label, status: label });
+          } else if (ev.type === "reasoning") {
+            // Separate consecutive steps' reasoning with a blank line so the
+            // trace reads as distinct passes (decide → read → answer).
+            if (!reasoningStart) reasoningStart = Date.now();
+            if (ev.step !== reasoningStep) {
+              reasoning += reasoning ? "\n\n" : "";
+              reasoningStep = ev.step;
+            }
+            reasoning += ev.text;
+            patchLast({ reasoning });
+          } else if (ev.type === "consent_required") {
+            // The episode is parked server-side awaiting search consent. Show
+            // the modal; the stream stays open and resumes once we POST back.
+            setPendingConsent({
+              pending_id: ev.pending_id,
+              query: ev.query,
+              reason: ev.reason,
+              user_input: ev.user_input,
+              disclosure: ev.disclosure,
+            });
+            patchLast({ status: "waiting for search consent" });
+          } else if (ev.type === "token") {
+            // Progressive answer: append the delta and drop the waiting state so
+            // the text renders live. The `final` event later replaces this with
+            // the authoritative answer (and the rich run payload).
+            streamed += ev.text;
+            patchLast({ content: streamed, working: false });
+          } else if (ev.type === "error") {
+            patchLast({ content: `Error: ${ev.message}`, working: false });
+          } else if (ev.type === "final") {
+            const f = ev as unknown as {
+              answer: string;
+              meta: string;
+              traces: Trace[];
+              doc_chunks: RunPayload["doc_chunks"];
+              gate_decisions: RunPayload["gate_decisions"];
+            };
+            gotFinal = true;
+            patchLast({
+              content: f.answer,
+              working: false,
+              phase: undefined,
+              durationS: reasoningStart
+                ? Math.max(1, Math.round((Date.now() - reasoningStart) / 1000))
+                : undefined,
+              // Keep the live-streamed reasoning if the authoritative traces
+              // carry none (e.g. low_effort steps the router didn't echo back),
+              // so the Thinking panel never goes empty after completion.
+              reasoning: reasoningFromTraces(f.traces) || reasoning || undefined,
+              run: {
+                meta: f.meta,
+                traces: f.traces,
+                doc_chunks: f.doc_chunks,
+                gate_decisions: f.gate_decisions,
+              },
+            });
+          }
+        }
+        if (!gotFinal) patchLast({ working: false });
+      } catch (err) {
+        // Abort = the user hit Stop; keep whatever streamed so far. Any other
+        // error surfaces in the message body. Nothing is re-transmitted.
+        if ((err as Error)?.name === "AbortError") {
+          patchLast({ working: false });
+        } else {
+          patchLast({ content: `Error: ${(err as Error)?.message ?? err}`, working: false });
+        }
+      } finally {
+        abortRef.current = null;
+        setIsRunning(false);
+        setPendingConsent(null);
+        void refreshThreads();
+        onActivity();
+      }
+    },
+    [patchLast, refreshThreads, onActivity],
+  );
+
+  // Answer the in-flight consent prompt. Approving sends the (possibly edited)
+  // query verbatim; cancelling declines so the agent answers from its own
+  // knowledge. Either way the stream resumes on its own.
+  const onConsentSubmit = useCallback(
+    async (query: string, auto: boolean) => {
+      const p = pendingConsent;
+      if (!p) return;
+      setPendingConsent(null);
+      // Ticking auto-consent in the dialog flips the composer toggle on so the
+      // two controls always agree.
+      if (auto) setAutoConsent(true);
+      await submitConsent(p.pending_id, true, query, auto);
+    },
+    [pendingConsent, setAutoConsent],
+  );
+
+  const onConsentCancel = useCallback(async () => {
+    const p = pendingConsent;
+    if (!p) return;
+    setPendingConsent(null);
+    await submitConsent(p.pending_id, false, "", false);
+  }, [pendingConsent]);
+
+  const onNew = useCallback(
+    async (message: AppendMessage) => {
+      const task = textOf(message.content);
+      if (!task) return;
+      await runTask(task);
+    },
+    [runTask],
+  );
+
+  // Rewind to the user turn at `userIndex`, re-send it (optionally with edited
+  // text), and stream a fresh answer. Backs both regenerate and edit-resend.
+  const resendFrom = useCallback(
+    async (userIndex: number, newText: string) => {
+      if (!newText.trim()) return;
+      abortRef.current?.abort();
+      // `userIndex` user/assistant turns precede the one we're re-sending, so
+      // the backend store must keep exactly that many turns.
+      if (convIdRef.current) {
+        await truncateConversation(convIdRef.current, userIndex);
+      }
+      setMessages((prev) => prev.slice(0, userIndex));
+      await runTask(newText);
+    },
+    [runTask],
+  );
+
+  // Stop the in-flight generation (composer Stop button).
+  const onCancel = useCallback(async () => {
+    abortRef.current?.abort();
+  }, []);
+
+  // Regenerate the assistant reply to the user turn identified by `parentId`.
+  const onReload = useCallback(
+    async (parentId: string | null) => {
+      const msgs = messagesRef.current;
+      const idx = parentId ? msgs.findIndex((m) => m.id === parentId) : 0;
+      if (idx < 0) return;
+      await resendFrom(idx, msgs[idx]?.content ?? "");
+    },
+    [resendFrom],
+  );
+
+  // Edit-and-resend a user turn: replace its text and re-run from that point.
+  const onEdit = useCallback(
+    async (message: AppendMessage) => {
+      const msgs = messagesRef.current;
+      const parentIdx = message.parentId
+        ? msgs.findIndex((m) => m.id === message.parentId)
+        : -1;
+      const editIndex = parentIdx + 1; // the user turn right after its parent
+      await resendFrom(editIndex, textOf(message.content));
+    },
+    [resendFrom],
+  );
+
+  // Open a conversation by id: load its turns into the message store and mark
+  // it active. Shared by the thread-list adapter and the content-search results
+  // list, which both need to switch the visible thread.
+  const switchToThread = useCallback(async (id: string) => {
+    const turns = await loadConversation(id);
+    convIdRef.current = id;
+    setActiveThreadId(id);
+    setMessages(
+      turns.map((t) => ({
+        id: crypto.randomUUID(),
+        role: t.role,
+        content: t.content,
+        files: t.files?.length ? t.files : undefined,
+        convId: id,
+        run:
+          t.role === "assistant"
+            ? turnToRun(t.meta, t.traces, t.doc_chunks)
+            : undefined,
+        reasoning:
+          t.role === "assistant" ? reasoningFromTraces(t.traces) : undefined,
+      })),
+    );
+  }, []);
+
+  const runtime = useExternalStoreRuntime({
+    messages,
+    isRunning,
+    onNew,
+    onCancel,
+    onReload,
+    onEdit,
+    convertMessage,
+    adapters: {
+      attachments: createDocumentAttachmentAdapter(
+        ensureConversation,
+        onActivity,
+        addPendingFile,
+      ),
+      threadList: {
+        threadId: activeThreadId,
+        // Client-side title search over the (host-local) conversation list.
+        threads: threads
+          .filter((t) =>
+            filter ? t.title.toLowerCase().includes(filter.toLowerCase()) : true,
+          )
+          .map((t) => ({ status: "regular" as const, id: t.id, title: t.title })),
+        onSwitchToNewThread: () => {
+          newThread();
+          onNewThread();
+        },
+        onSwitchToThread: async (id) => {
+          onUnfiledThreadOpened();
+          await switchToThread(id);
+        },
+        onDelete: async (id) => {
+          await deleteConversation(id);
+          if (convIdRef.current === id) {
+            convIdRef.current = null;
+            setActiveThreadId(undefined);
+            setMessages([]);
+          }
+          await refreshThreads();
+          onActivity();
+        },
+      },
+    },
+  });
+
+  return {
+    runtime,
+    activeThreadId,
+    switchToThread,
+    newThread,
+    refreshThreads,
+    pendingConsent,
+    onConsentSubmit,
+    onConsentCancel,
+    autoConsent,
+    setAutoConsent,
+  };
+}

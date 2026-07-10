@@ -1,0 +1,35 @@
+# Production override for the AWS deployment fronted by Kai's URL proxy.
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# Differences from the localhost-only base compose:
+#  * Publishes on 0.0.0.0:8000 so an off-box reverse proxy can reach it. Lock
+#    inbound 8000 to the proxy's source in the AWS security group (NOT the world).
+#    If the proxy runs on THIS box, change to "127.0.0.1:8000:8000".
+#  * restart: always (survive reboots).
+#  * Forwards NOIR_PUBLIC_ORIGIN + NOIR_AUTH_COOKIE_SECURE from .env so the
+#    same-origin CSRF/origin guard and Secure cookies work behind the public URL.
+#  * Single uvicorn worker is preserved (the Dockerfile CMD has no --workers):
+#    search-consent + per-user state are process-local, so do NOT add workers.
+services:
+  noir-demo:
+    # !override replaces the base file's 127.0.0.1 binding instead of merging
+    # (compose merges port lists additively, which double-binds 8000).
+    ports: !override
+      - "0.0.0.0:8732:8000"
+    environment:
+      NOIR_PUBLIC_ORIGIN: ${NOIR_PUBLIC_ORIGIN:-}
+      NOIR_AUTH_COOKIE_SECURE: ${NOIR_AUTH_COOKIE_SECURE:-true}
+      # Bound the in-memory per-user cache (LRU eviction beyond this many users).
+      NOIR_MAX_USER_SPACES: ${NOIR_MAX_USER_SPACES:-256}
+    # Single worker is mandatory (consent + per-user caches are process-local).
+    # --limit-concurrency sheds load with 503s past a ceiling instead of letting
+    # connections pile up unbounded; keep-alive trimmed so idle sockets release.
+    command:
+      - uvicorn
+      - noir_agentic_demo.api.server:app
+      - "--host=0.0.0.0"
+      - "--port=8000"
+      - "--workers=1"
+      - "--limit-concurrency=128"
+      - "--timeout-keep-alive=10"
+    restart: always

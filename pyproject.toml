@@ -1,0 +1,40 @@
+[project]
+name = "noir-agentic-demo"
+version = "0.1.0"
+description = "Privacy-preserving agentic layer demo over the OppyAI Neural Crypto API"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=2.0",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.2",
+    "httpx>=0.27",
+    "cryptography>=42.0",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "respx>=0.21",
+]
+# The demo UI is a React/assistant-ui SPA (web/) served by this FastAPI bridge.
+web = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+    "pyjwt[crypto]>=2.8",
+]
+docs = [
+    "pypdf>=4.0",
+    "python-docx>=1.1",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["noir_agentic_demo*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

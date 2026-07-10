@@ -1,0 +1,902 @@
+"""FastAPI bridge: exposes the Runner to the assistant-ui React frontend.
+
+Localhost-only by design. This server is a thin transport over the trusted
+agentic layer — it adds NO new egress beyond the auth-only Google JWKS fetch
+used to verify sign-ins (CLAUDE.md §2). Every model call still goes through the
+Neural Crypto router via the Runner, and the socket-level egress guard
+(installed when the Runner is built) remains the keystone. Uploaded files are
+parsed locally into a per-user in-process DocumentStore and never leave the host
+except, as ordinary prompt context, through the router.
+
+Auth: Google OAuth (Authorization Code + PKCE) is performed in the browser; the
+resulting ID token is POSTed here, verified against Google's public keys, and
+exchanged for our own host-local session cookie. Every /api data route requires
+that session and is partitioned by the user's Google `sub`, so conversations
+and uploaded documents are private per user. When NOIR_AUTH_ENABLED is false the
+bridge runs as a single local user (offline/stub demo).
+
+The browser talks only to this origin (plus Google's own auth endpoints during
+sign-in); static SPA assets are self-hosted from web/dist. No third-party CDNs,
+no analytics, no Assistant Cloud."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import queue
+import threading
+import uuid
+from pathlib import Path
+
+import openai
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from noir_agentic_demo.api.guards import RateLimiter, allowed_origin_hosts, check_origin
+from noir_agentic_demo.auth.context import AuthContext
+from noir_agentic_demo.auth.local import LocalUserStore
+from noir_agentic_demo.auth.session import Session
+from noir_agentic_demo.conversations.store import TurnRecord
+from noir_agentic_demo.demo.explainer import ZONES, trust_banner
+from noir_agentic_demo.loop.types import ConsentDecision, ConsentRequest, StepRecord
+from noir_agentic_demo.model_client.types import Message
+from noir_agentic_demo.runner import Runner, UserSpace, _env_key
+
+SPA_DIST = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
+
+# Hard caps on untrusted client input. Uploads are read fully into memory and
+# parsed locally, so an unbounded file is a trivial OOM; the task string rides
+# into the model context. Generous for the demo, finite by design.
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB per file
+MAX_UPLOAD_FILES = 10
+MAX_TASK_CHARS = 16_000
+MAX_IMPORT_TURNS = 2_000  # cap on a single imported conversation
+
+# Credential-attempt rate limit (per client IP): generous enough for honest use,
+# tight enough to blunt brute-forcing. Applied to the sensitive auth POSTs.
+_auth_limiter = RateLimiter(max_attempts=20, window_s=60.0)
+
+# Per-user chat rate limit (keyed by the signed-in user's sub, not IP): keeps one
+# user from monopolizing the shared router quota and blunts runaway/bot clients.
+# Generous for honest interactive use; each turn can be a multi-call search.
+# Overridable via env for load testing / different deployments.
+_chat_limiter = RateLimiter(
+    max_attempts=int(os.environ.get("NOIR_CHAT_RATE_MAX", "30")),
+    window_s=float(os.environ.get("NOIR_CHAT_RATE_WINDOW_S", "60")),
+)
+
+# Search-consent disclosure shown in the UI before any query reaches Brave.
+BRAVE_DISCLOSURE = (
+    "By continuing, you consent to send this search query to the Brave Search "
+    "API. A record of search queries submitted to the Brave Search API via a "
+    "customer's Search API account is retained for a maximum of 90 days for "
+    "billing and troubleshooting, subject to Brave's legal obligations "
+    "(see Brave's Privacy Policy). The query is sent exactly as shown."
+)
+
+# How long the episode thread parks waiting for the user to answer a consent
+# prompt. On timeout the search is treated as declined and the agent falls back
+# to its own knowledge — no query leaves the host.
+CONSENT_TIMEOUT_S = 180.0
+
+# Pending consent prompts, keyed by a one-shot id. Each slot carries a
+# threading.Event the parked episode waits on, the owning user's `sub` (so only
+# that user can answer), and the eventual decision. Process-local; never
+# persisted, never transmitted.
+_pending_consent: dict[str, dict] = {}
+_pending_lock = threading.Lock()
+
+# Conversations whose user ticked "auto-consent": further searches in that
+# conversation skip the dialog and proceed with the user's own prompt. In-memory
+# only (resets on restart), per conversation id.
+_auto_consent: set[str] = set()
+
+
+def sensitive_auth(request: Request) -> None:
+    """Dependency for auth POSTs: CSRF origin check + credential rate limit."""
+    check_origin(request)
+    _auth_limiter.dependency(request)
+
+app = FastAPI(title="NOIR Agentic Layer")
+
+# Same-origin in production (SPA served below). CORS is opened to localhost so a
+# Vite dev server (5173) can talk to this API during development, and to the
+# deployment's own public origin(s) (NOIR_PUBLIC_ORIGIN) when fronted by a proxy
+# — same-origin SPA requests don't trigger CORS, but this keeps any non-default
+# fronting working. allow_credentials is required so the session cookie rides.
+_cors_origins = sorted(
+    {f"http://{h}" for h in allowed_origin_hosts()}
+    | {f"https://{h}" for h in allowed_origin_hosts()}
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+log = logging.getLogger("noir.api")
+# Ensure our INFO lines (router liveness, masked key fingerprint, health probes)
+# actually reach the console. Under uvicorn the root logger has no handler for
+# "noir.api", so attach one at INFO without disturbing uvicorn's own handlers.
+if not log.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(levelname)s:     [noir.api] %(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+# The Runner installs the egress guard on construction.
+runner = Runner()
+
+# Startup liveness probe: fail LOUD and legible if the Neural Crypto router is
+# unreachable (e.g. a 502 upstream outage), instead of letting it surface only
+# mid-chat as a raw gateway error. Non-fatal — the server still boots so the SPA
+# and a clear /api/health can be served. Counts/codes only, never content.
+# Masked key fingerprint (first 6 + last 4, never the full secret) so the log can
+# confirm *which* NOIR API key is loaded without leaking it (CLAUDE.md §2.5).
+_key = runner.cfg.api_key.get_secret_value()
+if _key:
+    _key_fp = f"{_key[:6]}…{_key[-4:]} (len={len(_key)})"
+else:
+    _key_fp = "<empty>"
+_router_ok, _router_detail = runner.client.health_detail()
+if _router_ok:
+    log.info(
+        "Neural Crypto router: %s (backend=%s, model=%s, key=%s)",
+        _router_detail, runner.cfg.backend, runner.cfg.model, _key_fp,
+    )
+else:
+    log.warning(
+        "Neural Crypto router NOT READY: %s (backend=%s, key=%s)",
+        _router_detail, runner.cfg.backend, _key_fp,
+    )
+# Host-local email/password store (egress option A — no email is ever sent).
+# Built only when auth is enabled; shares the no-auto-mint key discipline so a
+# restart never orphans the encrypted credentials.
+AUTH_USERS_PATH = os.environ.get("NOIR_AUTH_USERS_PATH", "auth_store/users.json.enc")
+user_store = (
+    LocalUserStore(
+        AUTH_USERS_PATH, _env_key("NOIR_AUTH_USERS_KEY", required=runner.auth.enabled)
+    )
+    if runner.auth.enabled
+    else None
+)
+# Same footgun guard as the conversation key: when auth is enabled (a real
+# deployment), the session-signing key must be provisioned, not auto-minted —
+# otherwise a restart silently invalidates every live session.
+auth = AuthContext(
+    runner.auth,
+    _env_key("NOIR_AUTH_SESSION_KEY", required=runner.auth.enabled),
+    user_store=user_store,
+)
+
+
+def current_user(request: Request) -> Session:
+    return auth.current_user(request)
+
+
+def user_space(user: Session = Depends(current_user)) -> UserSpace:
+    return runner.space(user.sub)
+
+
+# ----------------------------------------------------------------- models
+class ChatRequest(BaseModel):
+    task: str
+    conversation_id: str | None = None
+    # UI mode selector: "auto" (default, self-deciding), "chat" (no egress), or
+    # "search" (force a web search). Unknown values fall back to auto-classify.
+    mode: str | None = None
+    # Project this (new) conversation belongs to, or None for an unfiled chat.
+    # Only used when a conversation is created; ignored for an existing one
+    # (its stored project_id wins).
+    project_id: str | None = None
+    # Standing search-consent for this turn: when true the user has flipped the
+    # composer's auto-search toggle, so web searches are approved without the
+    # per-query consent dialog. Off by default (each search prompts).
+    auto_consent: bool = False
+    # IDs of files uploaded to this conversation that the user attached to THIS
+    # turn (via the composer "+"). Resolved to display metadata and stored on the
+    # user turn so the chat renders file chips inline. Unknown IDs are ignored.
+    file_ids: list[str] = []
+
+
+class CallbackRequest(BaseModel):
+    code: str
+    code_verifier: str
+    redirect_uri: str
+
+
+class CredentialsRequest(BaseModel):
+    email: str
+    password: str
+
+
+class TokenRequest(BaseModel):
+    token: str
+
+
+class EmailRequest(BaseModel):
+    email: str
+
+
+class ResetRequest(BaseModel):
+    token: str
+    password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+
+def _trace_dict(trace) -> dict:
+    return {
+        "step": trace.step,
+        "thinking": trace.thinking,
+        "tool_query": trace.tool_query,
+        "tool_reason": trace.tool_reason,
+        "observation": trace.observation,
+        "sources": [s.model_dump() for s in trace.sources],
+    }
+
+
+def _turn_dict(rec: TurnRecord) -> dict:
+    return {
+        "role": rec.role,
+        "content": rec.content,
+        "traces": [_trace_dict(t) for t in rec.traces],
+        "doc_chunks": [c.model_dump() for c in rec.doc_chunks],
+        "files": [f.model_dump() for f in rec.files],
+        "meta": rec.meta,
+    }
+
+
+def _meta_line(rep) -> str:
+    total_tokens = sum(s.usage.total_tokens for s in rep.result.steps)
+    line = (
+        f"mode {rep.mode} · {len(rep.result.steps)} step(s) · "
+        f"{total_tokens} tokens · {rep.duration_s:.1f} s"
+    )
+    if rep.return_ is not None:
+        line += f" · return {rep.return_:.2f}"
+    return line
+
+
+# --------------------------------------------------------------- auth routes
+@app.get("/api/auth/me")
+def auth_me(user: Session = Depends(current_user)) -> dict:
+    return {"sub": user.sub, "email": user.email, "verified": auth.is_verified(user.sub)}
+
+
+@app.post("/api/auth/callback", dependencies=[Depends(sensitive_auth)])
+def auth_callback(req: CallbackRequest, response: Response) -> dict:
+    session = auth.sign_in_with_code(
+        req.code, req.code_verifier, req.redirect_uri, response
+    )
+    return {"sub": session.sub, "email": session.email}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(response: Response) -> dict:
+    auth.sign_out(response)
+    return {"ok": True}
+
+
+# ---- email/password (host-local, no email sent — egress option A) --------
+@app.post("/api/auth/signup", dependencies=[Depends(sensitive_auth)])
+def auth_signup(req: CredentialsRequest, response: Response) -> dict:
+    session, verify_token = auth.sign_up(req.email, req.password, response)
+    # The verify token is returned for the UI to display; it is never emailed.
+    return {"sub": session.sub, "email": session.email, "verify_token": verify_token}
+
+
+@app.post("/api/auth/login", dependencies=[Depends(sensitive_auth)])
+def auth_login(req: CredentialsRequest, response: Response) -> dict:
+    session = auth.sign_in_with_password(req.email, req.password, response)
+    return {"sub": session.sub, "email": session.email}
+
+
+@app.post("/api/auth/verify", dependencies=[Depends(sensitive_auth)])
+def auth_verify(req: TokenRequest) -> dict:
+    return {"ok": auth.verify_email(req.token)}
+
+
+@app.post("/api/auth/forgot", dependencies=[Depends(sensitive_auth)])
+def auth_forgot(req: EmailRequest) -> dict:
+    # Always 200 (no account-existence oracle). The reset token, when issued,
+    # is returned for the UI to show — never emailed.
+    return {"ok": True, "reset_token": auth.start_password_reset(req.email)}
+
+
+@app.post("/api/auth/reset", dependencies=[Depends(sensitive_auth)])
+def auth_reset(req: ResetRequest) -> dict:
+    auth.reset_password(req.token, req.password)
+    return {"ok": True}
+
+
+@app.post("/api/auth/change-password", dependencies=[Depends(check_origin)])
+def auth_change_password(
+    req: ChangePasswordRequest, user: Session = Depends(current_user)
+) -> dict:
+    auth.change_password(user.sub, req.old_password, req.new_password)
+    return {"ok": True}
+
+
+@app.delete("/api/auth/account", dependencies=[Depends(check_origin)])
+def auth_delete_account(response: Response, user: Session = Depends(current_user)) -> dict:
+    # Purge host-local state first, then drop the credential + session.
+    runner.purge_user(user.sub)
+    auth.delete_account(user.sub, response)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------- meta routes
+@app.get("/api/config")
+def config() -> dict:
+    cfg = runner.cfg
+    return {
+        "deployment": cfg.deployment,
+        "backend": cfg.backend,
+        "host": cfg.router_host,
+        "model": cfg.model,
+        "banner": trust_banner(cfg.deployment, cfg.backend),
+        "zones": ZONES,
+        "auth_enabled": runner.auth.enabled,
+        "google_client_id": runner.auth.google_client_id,
+        "password_auth": auth.password_enabled,
+    }
+
+
+@app.get("/api/health")
+def health() -> dict:
+    """Live router-reachability probe for the SPA to surface a status banner.
+    Re-checked on demand (not cached) so a recovered upstream clears the warning
+    without a server restart. Returns a legible reason; no content, codes only."""
+    ok, detail = runner.client.health_detail()
+    log.info("Router health probe: ok=%s (%s) key=%s", ok, detail, _key_fp)
+    return {
+        "ok": ok,
+        "detail": detail,
+        "backend": runner.cfg.backend,
+        "model": runner.cfg.model,
+        "key_fingerprint": _key_fp,
+    }
+
+
+# ---------------------------------------------------------- conversations
+@app.get("/api/conversations")
+def list_conversations(
+    project_id: str | None = None,
+    unfiled: bool = False,
+    space: UserSpace = Depends(user_space),
+) -> list[dict]:
+    return [
+        m.model_dump()
+        for m in space.conversations.list(project_id=project_id, unfiled=unfiled)
+    ]
+
+
+# Cap on returned hits and the shortest query we'll scan for (decrypting every
+# conversation is not free; a 1-char query matches almost everything).
+SEARCH_LIMIT = 50
+SEARCH_MIN_LEN = 2
+
+
+@app.get("/api/conversations/search")
+def search_conversations(
+    q: str,
+    project_id: str | None = None,
+    unfiled: bool = False,
+    space: UserSpace = Depends(user_space),
+) -> list[dict]:
+    """Full-text search over the signed-in user's conversation titles and
+    message content. Host-local decrypt-and-scan — no egress."""
+    if len(q.strip()) < SEARCH_MIN_LEN:
+        return []
+    hits = space.conversations.search(q, project_id=project_id, unfiled=unfiled)
+    return [
+        {
+            "id": h.meta.id,
+            "title": h.meta.title,
+            "updated": h.meta.updated,
+            "snippet": h.snippet,
+            "matched_in": h.matched_in,
+        }
+        for h in hits[:SEARCH_LIMIT]
+    ]
+
+
+class ConvPatch(BaseModel):
+    title: str | None = None
+    # Use the sentinel "" to unfile (move out of any project); a non-empty
+    # string moves into that project; None leaves the project unchanged.
+    project_id: str | None = None
+    move_project: bool = False  # set True to apply project_id (incl. unfile)
+
+
+@app.patch("/api/conversations/{conv_id}", dependencies=[Depends(check_origin)])
+def patch_conversation(
+    conv_id: str, req: ConvPatch, space: UserSpace = Depends(user_space)
+) -> dict:
+    try:
+        if req.title is not None:
+            space.conversations.rename(conv_id, req.title)
+        if req.move_project:
+            space.conversations.set_project(conv_id, req.project_id or None)
+        return space.conversations.meta(conv_id).model_dump()
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+class CreateConvRequest(BaseModel):
+    title: str = "New chat"
+    project_id: str | None = None
+
+
+@app.post("/api/conversations", dependencies=[Depends(check_origin)])
+def create_conversation(
+    req: CreateConvRequest, space: UserSpace = Depends(user_space)
+) -> dict:
+    """Create an empty conversation up front. Used when the user attaches a file
+    before sending the first message: the file needs a conversation to live in
+    and be indexed against before the episode runs."""
+    return space.conversations.create(req.title, req.project_id).model_dump()
+
+
+@app.get("/api/conversations/{conv_id}")
+def load_conversation(conv_id: str, space: UserSpace = Depends(user_space)) -> list[dict]:
+    return [_turn_dict(r) for r in space.conversations.load(conv_id)]
+
+
+@app.delete("/api/conversations/{conv_id}")
+def delete_conversation(conv_id: str, space: UserSpace = Depends(user_space)) -> dict:
+    space.conversations.delete(conv_id)
+    return {"ok": True}
+
+
+class TruncateRequest(BaseModel):
+    keep: int
+
+
+@app.post("/api/conversations/{conv_id}/truncate")
+def truncate_conversation(
+    conv_id: str, req: TruncateRequest, space: UserSpace = Depends(user_space)
+) -> dict:
+    """Rewind a conversation to its first `keep` turns. Backs edit-resend and
+    regenerate: the client rewinds the store, then POSTs the new (or repeated)
+    user turn through /api/chat as usual."""
+    if req.keep < 0:
+        raise HTTPException(400, "keep must be >= 0")
+    try:
+        space.conversations.truncate(conv_id, req.keep)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"ok": True}
+
+
+class ImportRequest(BaseModel):
+    title: str = "Imported conversation"
+    turns: list[TurnRecord] = []
+
+
+@app.get("/api/conversations/{conv_id}/export")
+def export_conversation(conv_id: str, space: UserSpace = Depends(user_space)) -> dict:
+    """Decrypt a conversation into plain JSON for a host-local download/backup.
+    Stays on the box (the browser saves it); nothing is transmitted off-host."""
+    try:
+        meta = space.conversations.meta(conv_id)
+        turns = space.conversations.load(conv_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"version": 1, "title": meta.title, "turns": [_turn_dict(t) for t in turns]}
+
+
+@app.post("/api/conversations/import")
+def import_conversation(req: ImportRequest, space: UserSpace = Depends(user_space)) -> dict:
+    """Re-encrypt a previously exported conversation into THIS user's space as a
+    new conversation. Bounded to keep an untrusted upload finite."""
+    if len(req.turns) > MAX_IMPORT_TURNS:
+        raise HTTPException(413, f"too many turns (max {MAX_IMPORT_TURNS})")
+    meta = space.conversations.create(req.title or "Imported conversation")
+    for turn in req.turns:
+        # ts is re-stamped on append; preserve role/content/traces/doc_chunks/meta.
+        turn.ts = 0.0
+        space.conversations.append(meta.id, turn)
+    return {"id": meta.id, "title": meta.title, "turns": len(req.turns)}
+
+
+# ----------------------------------------------------------------- files
+# Files are persisted, encrypted, host-local, and scoped two ways: to a PROJECT
+# (shared across the project's chats) or to a single CONVERSATION. Both are
+# served by the same EncryptedFileStore; the routes below just pick the store.
+# Upload/preview add NO new egress — bytes stay on the host (CLAUDE.md §2).
+async def _ingest(files: list[UploadFile], store) -> dict:
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(413, f"too many files (max {MAX_UPLOAD_FILES})")
+    added = []
+    for f in files:
+        data = await f.read()
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                413, f"{f.filename or 'file'} exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB"
+            )
+        added.append(store.add(f.filename or "upload", data, f.content_type or ""))
+    # `added` lets the composer capture exactly the files from THIS upload (to
+    # attach them to the outgoing turn) without racing on the full list.
+    return _files_payload(store, added)
+
+
+def _files_payload(store, added=None) -> dict:
+    return {
+        "files": [m.model_dump() for m in store.documents],
+        "chunks": len(store),
+        "added": [m.model_dump() for m in (added or [])],
+    }
+
+
+def _preview(store, file_id: str) -> Response:
+    got = store.open_original(file_id)
+    if got is None:
+        raise HTTPException(404, "no such file")
+    name, content_type, data = got
+    # inline so the browser renders PDFs/images in a preview pane; host-local.
+    return Response(
+        content=data,
+        media_type=content_type or "application/octet-stream",
+        headers={"Content-Disposition": f'inline; filename="{name}"'},
+    )
+
+
+# ---- project files -------------------------------------------------------
+@app.get("/api/projects/{pid}/files")
+def list_project_files(pid: str, space: UserSpace = Depends(user_space)) -> dict:
+    return _files_payload(space.projects.files(pid))
+
+
+@app.post("/api/projects/{pid}/files")
+async def upload_project_files(
+    pid: str, files: list[UploadFile], space: UserSpace = Depends(user_space)
+) -> dict:
+    return await _ingest(files, space.projects.files(pid))
+
+
+@app.delete("/api/projects/{pid}/files/{file_id}")
+def delete_project_file(
+    pid: str, file_id: str, space: UserSpace = Depends(user_space)
+) -> dict:
+    store = space.projects.files(pid)
+    if not store.remove(file_id):
+        raise HTTPException(404, "no such file")
+    return _files_payload(store)
+
+
+@app.get("/api/projects/{pid}/files/{file_id}/preview")
+def preview_project_file(
+    pid: str, file_id: str, space: UserSpace = Depends(user_space)
+) -> Response:
+    return _preview(space.projects.files(pid), file_id)
+
+
+# ---- conversation files --------------------------------------------------
+@app.get("/api/conversations/{conv_id}/files")
+def list_conv_files(conv_id: str, space: UserSpace = Depends(user_space)) -> dict:
+    return _files_payload(space.conv_files(conv_id))
+
+
+@app.post("/api/conversations/{conv_id}/files")
+async def upload_conv_files(
+    conv_id: str, files: list[UploadFile], space: UserSpace = Depends(user_space)
+) -> dict:
+    return await _ingest(files, space.conv_files(conv_id))
+
+
+@app.delete("/api/conversations/{conv_id}/files/{file_id}")
+def delete_conv_file(
+    conv_id: str, file_id: str, space: UserSpace = Depends(user_space)
+) -> dict:
+    store = space.conv_files(conv_id)
+    if not store.remove(file_id):
+        raise HTTPException(404, "no such file")
+    return _files_payload(store)
+
+
+@app.get("/api/conversations/{conv_id}/files/{file_id}/preview")
+def preview_conv_file(
+    conv_id: str, file_id: str, space: UserSpace = Depends(user_space)
+) -> Response:
+    return _preview(space.conv_files(conv_id), file_id)
+
+
+# ------------------------------------------------------------- projects
+class ProjectRequest(BaseModel):
+    name: str = ""
+    instructions: str = ""
+
+
+@app.get("/api/projects")
+def list_projects(space: UserSpace = Depends(user_space)) -> list[dict]:
+    return [m.model_dump() for m in space.projects.list()]
+
+
+@app.post("/api/projects", dependencies=[Depends(check_origin)])
+def create_project(req: ProjectRequest, space: UserSpace = Depends(user_space)) -> dict:
+    return space.projects.create(req.name, req.instructions).model_dump()
+
+
+@app.get("/api/projects/{pid}")
+def get_project(pid: str, space: UserSpace = Depends(user_space)) -> dict:
+    m = space.projects.get(pid)
+    if m is None:
+        raise HTTPException(404, "no such project")
+    return m.model_dump()
+
+
+class ProjectPatch(BaseModel):
+    name: str | None = None
+    instructions: str | None = None
+
+
+@app.patch("/api/projects/{pid}", dependencies=[Depends(check_origin)])
+def patch_project(
+    pid: str, req: ProjectPatch, space: UserSpace = Depends(user_space)
+) -> dict:
+    try:
+        return space.projects.update(pid, req.name, req.instructions).model_dump()
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.delete("/api/projects/{pid}", dependencies=[Depends(check_origin)])
+def delete_project(pid: str, space: UserSpace = Depends(user_space)) -> dict:
+    # Unfile child conversations (they survive as loose chats), then drop the
+    # project + its shared files.
+    for m in space.conversations.list(project_id=pid):
+        space.conversations.set_project(m.id, None)
+    space.projects.delete(pid)
+    return {"ok": True}
+
+
+# -------------------------------------------------------------------- chat
+@app.post("/api/chat")
+def chat(
+    req: ChatRequest,
+    user: Session = Depends(current_user),
+    space: UserSpace = Depends(user_space),
+) -> StreamingResponse:
+    # Per-user throttle before any work: protects the shared router quota.
+    _chat_limiter.check(user.sub)
+    if not req.task.strip():
+        raise HTTPException(400, "empty task")
+    if len(req.task) > MAX_TASK_CHARS:
+        raise HTTPException(413, f"task exceeds {MAX_TASK_CHARS} characters")
+
+    convs = space.conversations
+    conv_id = req.conversation_id or convs.create(req.task, req.project_id).id
+    # Resolve the conversation's project (its stored project_id is authoritative
+    # for an existing chat) → shared project files + instructions.
+    conv_meta = convs.meta(conv_id)
+    project_id = conv_meta.project_id
+    project = space.projects.get(project_id) if project_id else None
+    extra_system = project.instructions if project else None
+    documents = space.doc_source(conv_id, project_id)
+    # Build history from the encrypted store BEFORE recording this turn.
+    prior = convs.load(conv_id)
+    # First real message into a pre-created (empty) conversation: adopt the task
+    # as the title so attach-before-send chats are not stuck on "New chat".
+    if not prior and conv_meta.title == "New chat":
+        convs.rename(conv_id, req.task)
+    history = [Message(role=r.role, content=r.content) for r in prior]
+    # Resolve attached file IDs to display metadata so the user turn carries its
+    # file chips (host-local lookup, no egress). Unknown IDs are dropped.
+    attached = []
+    if req.file_ids:
+        conv_store = space.conv_files(conv_id)
+        by_id = {m.id: m for m in conv_store.documents}
+        attached = [by_id[fid] for fid in req.file_ids if fid in by_id]
+    convs.append(
+        conv_id, TurnRecord(role="user", content=req.task, files=attached)
+    )
+
+    events: queue.Queue = queue.Queue()
+    holder: dict = {}
+
+    def work() -> None:
+        try:
+            def on_step(rec: StepRecord) -> None:
+                events.put(
+                    {
+                        "type": "status",
+                        "step": rec.step,
+                        "text": (
+                            f"step {rec.step} · {rec.mode} · {rec.action_kind} · "
+                            f"{rec.router_calls} router call(s) · "
+                            f"{rec.usage.total_tokens} tokens"
+                        ),
+                    }
+                )
+
+            def on_token(text: str) -> None:
+                # Incremental visible-answer text. Counts/timings only elsewhere;
+                # this is the answer the user is already entitled to see, streamed
+                # as the router produces it — no new exposure (CLAUDE.md §2).
+                events.put({"type": "token", "text": text})
+
+            def on_reasoning(step: int, text: str) -> None:
+                # Incremental thinking-trace text for live LOCAL display only
+                # (CLAUDE.md §2.4): streamed over the same-origin localhost bridge
+                # exactly like answer tokens, never logged or transmitted. The UI
+                # keeps it collapsed behind a "Thinking" button by default.
+                events.put({"type": "reasoning", "step": step, "text": text})
+
+            def on_phase(step: int, phase: str) -> None:
+                # The loop phase a step is entering ("decide"/"search"/"read"/
+                # "answer") — drives the UI's live status label. Telemetry-safe
+                # (no content).
+                events.put({"type": "phase", "step": step, "phase": phase})
+
+            def on_consent(creq: ConsentRequest) -> ConsentDecision:
+                # Human-in-the-loop egress gate: park this episode thread until
+                # the user approves (or edits, or declines) the search query.
+                # Standing consent for the conversation skips the dialog. The
+                # composer's auto-search toggle (req.auto_consent) and a prior
+                # in-dialog "auto-consent" tick (the _auto_consent set) are
+                # equivalent here: either one auto-approves without prompting.
+                if req.auto_consent or conv_id in _auto_consent:
+                    if req.auto_consent:
+                        _auto_consent.add(conv_id)
+                    return ConsentDecision(approved=True, query=creq.query, auto=True)
+                pending_id = uuid.uuid4().hex
+                ev = threading.Event()
+                with _pending_lock:
+                    _pending_consent[pending_id] = {
+                        "event": ev, "decision": None, "sub": user.sub,
+                    }
+                events.put({
+                    "type": "consent_required",
+                    "pending_id": pending_id,
+                    "query": creq.query,
+                    "reason": creq.reason,
+                    "user_input": creq.user_input,
+                    "disclosure": BRAVE_DISCLOSURE,
+                })
+                granted = ev.wait(timeout=CONSENT_TIMEOUT_S)
+                with _pending_lock:
+                    slot = _pending_consent.pop(pending_id, None)
+                if not granted or slot is None or slot["decision"] is None:
+                    # Timed out or torn down — treat as a decline, no egress.
+                    return ConsentDecision(approved=False, query=creq.query)
+                decision: ConsentDecision = slot["decision"]
+                if decision.approved and decision.auto:
+                    _auto_consent.add(conv_id)
+                return decision
+
+            holder["rep"] = runner.run_episode(
+                req.task,
+                space=space,
+                history=history,
+                documents=documents,
+                on_step=on_step,
+                on_token=on_token,
+                on_reasoning=on_reasoning,
+                on_phase=on_phase,
+                on_consent=on_consent,
+                mode=req.mode,
+                extra_system=extra_system,
+                evaluate=False,  # no LLM-judge call on the live path
+            )
+        except openai.APIStatusError as exc:
+            # The router (or its gateway) returned an HTTP error. Surface a clean,
+            # legible message instead of dumping a raw gateway HTML body. A 5xx is
+            # an upstream outage the user can simply retry; a 4xx is config/auth.
+            status = exc.status_code
+            if status in (502, 503, 504):
+                holder["err"] = (
+                    f"The Neural Crypto router is temporarily unavailable "
+                    f"(HTTP {status}). The request was retried automatically; "
+                    "please try again shortly."
+                )
+            elif status in (401, 403):
+                holder["err"] = f"The Neural Crypto router rejected the API key (HTTP {status})."
+            else:
+                holder["err"] = f"The Neural Crypto router returned an error (HTTP {status})."
+        except Exception as exc:  # noqa: BLE001 — report to client, never leak content
+            holder["err"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            events.put(None)
+
+    threading.Thread(target=work, daemon=True).start()
+
+    def stream():
+        yield json.dumps({"type": "start", "conversation_id": conv_id}) + "\n"
+        while True:
+            item = events.get()
+            if item is None:
+                break
+            yield json.dumps(item) + "\n"
+
+        if "err" in holder:
+            yield json.dumps({"type": "error", "message": holder["err"]}) + "\n"
+            return
+
+        rep = holder["rep"]
+        meta = _meta_line(rep)
+        convs.append(
+            conv_id,
+            TurnRecord(
+                role="assistant",
+                content=rep.result.answer,
+                traces=rep.result.traces,
+                doc_chunks=rep.result.doc_chunks,
+                meta=meta,
+            ),
+        )
+        yield json.dumps(
+            {
+                "type": "final",
+                "conversation_id": conv_id,
+                "answer": rep.result.answer,
+                "meta": meta,
+                "mode": rep.mode,
+                "traces": [_trace_dict(t) for t in rep.result.traces],
+                "doc_chunks": [c.model_dump() for c in rep.result.doc_chunks],
+                "gate_decisions": rep.gate_decisions,
+            }
+        ) + "\n"
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+class ConsentResponse(BaseModel):
+    pending_id: str
+    approved: bool
+    query: str = ""
+    auto: bool = False
+
+
+@app.post("/api/chat/consent", dependencies=[Depends(check_origin)])
+def chat_consent(req: ConsentResponse, user: Session = Depends(current_user)) -> dict:
+    """Answer a pending search-consent prompt. Wakes the parked episode thread
+    with the user's decision (approve/decline + possibly-edited query). Only the
+    user who owns the pending request may answer it."""
+    with _pending_lock:
+        slot = _pending_consent.get(req.pending_id)
+        if slot is None:
+            raise HTTPException(404, "no such pending consent (it may have timed out)")
+        if slot["sub"] != user.sub:
+            raise HTTPException(403, "not your consent request")
+        slot["decision"] = ConsentDecision(
+            approved=req.approved, query=req.query, auto=req.auto
+        )
+        slot["event"].set()
+    return {"ok": True}
+
+
+# ----------------------------------------------------------- static SPA
+# Registered last so /api/* always wins. html=True serves index.html for any
+# unmatched path (SPA client-side routing). Mount only if a build exists.
+#
+# Cache discipline: Vite emits content-hashed asset filenames (index-<hash>.js),
+# so those are safe to cache immutably. But index.html references the current
+# hashes by name — if the BROWSER caches index.html, a new build is never picked
+# up (the user keeps running stale JS even after a refresh). So we serve HTML and
+# other unhashed entry files with `no-cache` (revalidate every load) while
+# letting the hashed /assets/* cache forever. This is what stops a deployed fix
+# from being invisible behind a stale bundle.
+class _SPAStatics(StaticFiles):
+    async def get_response(self, path: str, scope):  # type: ignore[override]
+        response = await super().get_response(path, scope)
+        if path == "." or path.endswith(".html"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        elif path.startswith("assets/"):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
+if SPA_DIST.is_dir():
+    app.mount("/", _SPAStatics(directory=str(SPA_DIST), html=True), name="spa")

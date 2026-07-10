@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+conversations_store/
+*.egg-info/
+auth_store/
+web/node_modules/
+web/dist/
+.pytest_cache/

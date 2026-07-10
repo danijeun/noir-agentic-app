@@ -1,0 +1,22 @@
+# Secrets and host-local state must never enter the image.
+.env
+conversations_store/
+auth_store/
+web/auth_store/
+web/conversations_store/
+
+# Build artifacts / caches rebuilt inside the image.
+web/node_modules/
+web/dist/
+.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Misc
+.git/
+.gitignore
+*.md
+!README.md

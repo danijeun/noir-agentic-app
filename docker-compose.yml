@@ -1,0 +1,37 @@
+# NOIR Agentic Layer — demo, containerized.
+#
+# Quick start (zero secrets, stub backend):
+#   docker compose up --build
+#   open http://127.0.0.1:8000
+#
+# Live demo: put a real NOIR_API_KEY (and BRAVE_API_KEY for search) in .env and
+# set NOIR_BACKEND=router, then `docker compose up --build`.
+
+services:
+  noir-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Localhost-only: bind the published port to the loopback interface so the
+    # demo stays host-local, matching the same-origin/no-third-party design.
+    ports:
+      - "127.0.0.1:8000:8000"
+    # Load secrets/config from .env if present (optional in stub mode).
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Safe, keyless defaults so the container boots and shows the UI/loop
+      # with no configuration. Override in .env for a live demo.
+      NOIR_BACKEND: ${NOIR_BACKEND:-stub}
+      NOIR_DEPLOYMENT: ${NOIR_DEPLOYMENT:-hosted}
+      NOIR_AUTH_ENABLED: ${NOIR_AUTH_ENABLED:-false}
+    # Persist host-local encrypted state across rebuilds.
+    volumes:
+      - conversations:/app/conversations_store
+      - auth:/app/auth_store
+    restart: unless-stopped
+
+volumes:
+  conversations:
+  auth:
