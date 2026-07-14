@@ -14,16 +14,31 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 # The ANSWER: marker, tolerant of the markdown the model wraps around it. We
 # tell the model to "use Markdown", so it routinely emits `**ANSWER:**`,
-# `### ANSWER:`, or a quote/indent before it. The bare `^ANSWER:` match used to
-# reject all of those, which sent a perfectly good answer into a reparse/continue
-# spin (4 thinking steps, ~56K tokens) instead of terminating in one. Accept an
-# optional heading/blockquote prefix, optional bold/italic emphasis, optional
-# space before the colon, and optional closing emphasis after it.
+# `**ANSWER**:`, `### ANSWER:`, or a quote/indent before it. The bare `^ANSWER:`
+# match used to reject all of those, which sent a perfectly good answer into a
+# reparse/continue spin (4 thinking steps, ~56K tokens) instead of terminating
+# in one. Accept an optional heading/blockquote prefix, optional bold/italic
+# emphasis (closing either before or after the colon), and optional space
+# around the colon.
+#
+# The closing emphasis is a BACKREFERENCE to the opening one: it is only
+# decoration when it mirrors an opener (`**ANSWER:**`). An unconditional
+# `(?:\*{1,2})?` used to eat the opening `**`/`_` of an answer that legitimately
+# STARTS with emphasis (`ANSWER: **Paris** is ...` → `Paris** is ...`), breaking
+# the rendered Markdown. The `[*_]{1,2}(?=\s|$)` alternative only fires when the
+# stars are followed by whitespace/end — that can never open a CommonMark
+# emphasis span, so it is safe to treat as stray decoration (and it keeps the
+# streaming answer-sink from emitting a half-arrived `**` closer as content).
 _ANSWER_RE = re.compile(
-    r"^[ \t]{0,3}(?:[#>]{1,6}[ \t]*)?(?:\*{1,2}|_{1,2})?[ \t]*"
-    r"ANSWER[ \t]*:[ \t]*(?:\*{1,2}|_{1,2})?[ \t]*",
+    r"^[ \t]{0,3}(?:[#>]{1,6}[ \t]*)?(\*{1,2}|_{1,2})?[ \t]*"
+    r"ANSWER[ \t]*(?:\1[ \t]*)?:[ \t]*(?:\1|[*_]{1,2}(?=\s|$))?[ \t]*",
     re.MULTILINE,
 )
+
+# Fenced blocks / inline code inside the visible text: an `ANSWER:` line quoted
+# INSIDE a code sample (e.g. an answer explaining this very protocol) is content,
+# not a marker. An unterminated fence (still streaming in) masks to end-of-text.
+_CODE_SEGMENT_RE = re.compile(r"```[\s\S]*?(?:```|$)|`[^`\n]*`")
 
 
 class ParseFailure(ValueError):
@@ -68,8 +83,14 @@ def _extract_answer(text: str) -> str | None:
     mean untagged reasoning leaked into the visible text (the router sometimes
     drops the </think> close tag entirely) — in that degenerate case the real
     answer is the LAST ANSWER: line's own paragraph, not everything after the
-    first match."""
-    marks = list(_ANSWER_RE.finditer(text))
+    first match. Marker matches inside code fences / inline code are quoted
+    content, never markers."""
+    code_spans = [m.span() for m in _CODE_SEGMENT_RE.finditer(text)]
+    marks = [
+        m
+        for m in _ANSWER_RE.finditer(text)
+        if not any(s <= m.start() < e for s, e in code_spans)
+    ]
     if not marks:
         return None
     if len(marks) == 1:
