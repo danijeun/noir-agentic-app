@@ -17,6 +17,7 @@ export const FileManager: FC<{
   const [files, setFiles] = useState<StoredFileMeta[]>([]);
   const [chunks, setChunks] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [preview, setPreview] = useState<StoredFileMeta | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -31,18 +32,48 @@ export const FileManager: FC<{
     void load();
   }, [load, refreshKey]);
 
-  const onPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const picked = Array.from(e.target.files ?? []);
-    if (!base || picked.length === 0) return;
-    setBusy(true);
-    try {
-      const r = await api.uploadFiles(base, picked);
-      setFiles(r.files);
-      setChunks(r.chunks);
-    } finally {
-      setBusy(false);
-      if (inputRef.current) inputRef.current.value = "";
-    }
+  const ingest = useCallback(
+    async (picked: File[]) => {
+      if (!base || picked.length === 0) return;
+      setBusy(true);
+      try {
+        const r = await api.uploadFiles(base, picked);
+        setFiles(r.files);
+        setChunks(r.chunks);
+      } finally {
+        setBusy(false);
+        if (inputRef.current) inputRef.current.value = "";
+      }
+    },
+    [base],
+  );
+
+  const onPick = (e: React.ChangeEvent<HTMLInputElement>) =>
+    ingest(Array.from(e.target.files ?? []));
+
+  // Drag-and-drop over the whole panel. Only react to real file drags (not
+  // text selections), and ignore leave events that just cross into a child.
+  const hasFiles = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer.types).includes("Files");
+
+  const onDragOver = (e: React.DragEvent) => {
+    if (!base || busy || !hasFiles(e)) return;
+    e.preventDefault();
+    setDragging(true);
+  };
+
+  const onDragLeave = (e: React.DragEvent) => {
+    const next = e.relatedTarget as Node | null;
+    if (next && e.currentTarget.contains(next)) return;
+    setDragging(false);
+  };
+
+  const onDrop = (e: React.DragEvent) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    setDragging(false);
+    if (!base || busy) return;
+    void ingest(Array.from(e.dataTransfer.files));
   };
 
   const remove = async (id: string) => {
@@ -58,28 +89,44 @@ export const FileManager: FC<{
   };
 
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center justify-between">
-        <div className="text-muted-foreground text-xs">
-          {files.length === 0
-            ? (emptyHint ?? "No files yet.")
-            : `${files.length} file(s) · ${chunks} chunk(s), host-local only`}
-        </div>
-        <button
-          className="text-muted-foreground hover:text-foreground flex items-center gap-1 text-xs disabled:opacity-50"
-          disabled={busy || !base}
-          onClick={() => inputRef.current?.click()}
-        >
-          <Upload className="size-3.5" /> Add files
-        </button>
-        <input
-          ref={inputRef}
-          type="file"
-          multiple
-          hidden
-          onChange={(e) => void onPick(e)}
-        />
+    <div
+      className="flex flex-col gap-2"
+      onDragEnter={onDragOver}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      <div className="text-muted-foreground text-xs">
+        {files.length === 0
+          ? (emptyHint ?? "No files yet.")
+          : `${files.length} file(s) · ${chunks} chunk(s), host-local only`}
       </div>
+      <input
+        ref={inputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => void onPick(e)}
+      />
+
+      {/* Click-or-drop target: opens the OS picker on click; the drag handlers
+          on the panel above also accept files dropped anywhere on the list. */}
+      <button
+        className={`text-muted-foreground hover:text-foreground hover:border-foreground/30 flex items-center justify-center gap-1.5 rounded-lg border border-dashed px-3 py-3 text-xs transition-colors disabled:opacity-50 ${
+          dragging
+            ? "border-ring bg-accent/50 text-foreground"
+            : "border-border/60"
+        }`}
+        disabled={busy || !base}
+        onClick={() => inputRef.current?.click()}
+      >
+        <Upload className="size-3.5" />
+        {busy
+          ? "Uploading…"
+          : dragging
+            ? "Drop files to add"
+            : "Add files — click to browse or drag & drop"}
+      </button>
 
       <div className="flex max-h-72 flex-col gap-1 overflow-y-auto">
         {files.map((f) => (

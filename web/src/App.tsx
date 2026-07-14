@@ -6,8 +6,6 @@ import {
   Menu,
   MessagesSquare,
   Search,
-  ShieldAlert,
-  ShieldCheck,
   SquarePen,
 } from "lucide-react";
 import { Logo } from "./components/Logo";
@@ -19,7 +17,6 @@ import { AccountDialog } from "./components/auth/AccountDialog";
 import { ChatFilesBar } from "./components/ChatFilesBar";
 import { ProjectsSidebar } from "./components/ProjectsSidebar";
 import { ProjectOverview } from "./components/ProjectOverview";
-import { PrivacyDialog } from "./components/PrivacyDialog";
 import { ConsentDialog } from "./components/ConsentDialog";
 import { BackupControls } from "./components/BackupControls";
 import { TooltipProvider } from "./components/ui/tooltip";
@@ -84,10 +81,10 @@ export default function App() {
     return <AuthScreen config={config} onAuthed={() => void refreshSession()} />;
   }
 
-  return <AuthedApp config={config} user={authState.user} />;
+  return <AuthedApp user={authState.user} />;
 }
 
-function AuthedApp({ config, user }: { config: Config; user: Me | null }) {
+function AuthedApp({ user }: { user: Me | null }) {
   const [search, setSearch] = useState("");
   const [docRefresh, setDocRefresh] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -134,10 +131,6 @@ function AuthedApp({ config, user }: { config: Config; user: Me | null }) {
     setSidebarOpen(false);
     setMainView(id ? "project" : "chat");
   };
-
-  const offline = config.backend === "stub";
-  const hostedPlaintext = config.banner?.includes("DOES see plaintext");
-  const warn = offline || hostedPlaintext;
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
@@ -279,33 +272,6 @@ function AuthedApp({ config, user }: { config: Config; user: Me | null }) {
               </div>
             )}
 
-            {/* Privacy posture banner — opens the explainer */}
-            <div className="border-t p-2">
-              <PrivacyDialog
-                config={config}
-                trigger={
-                  <button
-                    className={`flex w-full items-start gap-1.5 rounded-md px-2.5 py-1.5 text-left text-[11px] leading-snug ${
-                      warn
-                        ? "bg-amber-500/10 text-amber-500"
-                        : "bg-emerald-500/10 text-emerald-500"
-                    }`}
-                    title="What privacy guarantee applies?"
-                  >
-                    {warn ? (
-                      <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
-                    ) : (
-                      <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />
-                    )}
-                    <span>
-                      {warn
-                        ? "Hosted router sees plaintext (demo)"
-                        : "Plaintext stays on host"}
-                    </span>
-                  </button>
-                }
-              />
-            </div>
           </aside>
 
           <main className="flex min-w-0 flex-1 flex-col">

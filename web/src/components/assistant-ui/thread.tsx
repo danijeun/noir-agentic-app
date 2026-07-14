@@ -79,11 +79,9 @@ export type ThreadComponents = {
   Welcome?: ComponentType | undefined;
   ToolFallback?: ToolCallMessagePartComponent | undefined;
   ToolGroup?:
-    | ComponentType<PropsWithChildren<{ group: ThreadGroupPart }>>
-    | undefined;
+    ComponentType<PropsWithChildren<{ group: ThreadGroupPart }>> | undefined;
   ReasoningGroup?:
-    | ComponentType<PropsWithChildren<{ group: ThreadGroupPart }>>
-    | undefined;
+    ComponentType<PropsWithChildren<{ group: ThreadGroupPart }>> | undefined;
 };
 
 export type ThreadProps = {
@@ -111,6 +109,15 @@ export const Thread: FC<ThreadProps> = ({ components = EMPTY_COMPONENTS }) => {
   );
 };
 
+// The AttachmentDropzone primitive reacts to ANY drag (it never inspects
+// dataTransfer.types), so dragging selected text across the chat would flash
+// the full-thread drop overlay. Its handlers are capture-phase on the wrapped
+// element, so a parent capture handler that stops propagation for non-file
+// drags filters them out before the primitive sees them.
+const stopNonFileDrags = (e: React.DragEvent) => {
+  if (!Array.from(e.dataTransfer.types).includes("Files")) e.stopPropagation();
+};
+
 const ThreadRoot: FC<{ isEmpty: boolean }> = ({ isEmpty }) => {
   const { Welcome = ThreadWelcome } = useContext(ThreadComponentsContext);
 
@@ -122,44 +129,74 @@ const ThreadRoot: FC<{ isEmpty: boolean }> = ({ isEmpty }) => {
         ["--composer-padding" as string]: "8px",
       }}
     >
-      <ThreadPrimitive.Viewport
-        turnAnchor="top"
-        data-slot="aui_thread-viewport"
-        className="relative flex flex-1 flex-col overflow-x-auto overflow-y-scroll scroll-smooth"
+      {/* Whole-chat drop target: files dropped anywhere in the thread become
+          composer attachments (uploaded to this conversation's host-local
+          encrypted store on send, so they persist in the chat). The composer
+          shell must NOT nest its own AttachmentDropzone inside this one — both
+          use capture-phase drop handlers and files would be added twice. */}
+      <div
+        className="flex min-h-0 flex-1 flex-col"
+        onDragEnterCapture={stopNonFileDrags}
+        onDragOverCapture={stopNonFileDrags}
+        onDropCapture={stopNonFileDrags}
       >
-        <div
-          className={cn(
-            "mx-auto flex w-full max-w-(--thread-max-width) flex-1 flex-col px-4 pt-4",
-            isEmpty && "justify-center",
-          )}
-        >
-          <AuiIf condition={isNewChatView}>
-            <Welcome />
-          </AuiIf>
+        <ComposerPrimitive.AttachmentDropzone asChild>
+          <div className="group/dropzone relative flex min-h-0 flex-1 flex-col">
+            <ThreadPrimitive.Viewport
+              turnAnchor="top"
+              data-slot="aui_thread-viewport"
+              className="relative flex flex-1 flex-col overflow-x-auto overflow-y-scroll scroll-smooth"
+            >
+              <div
+                className={cn(
+                  "mx-auto flex w-full max-w-(--thread-max-width) flex-1 flex-col px-4 pt-4",
+                  isEmpty && "justify-center",
+                )}
+              >
+                <AuiIf condition={isNewChatView}>
+                  <Welcome />
+                </AuiIf>
 
-          <div
-            data-slot="aui_message-group"
-            className="mb-14 flex flex-col gap-y-6 empty:hidden"
-          >
-            <ThreadPrimitive.Messages>
-              {() => <ThreadMessage />}
-            </ThreadPrimitive.Messages>
+                <div
+                  data-slot="aui_message-group"
+                  className="mb-14 flex flex-col gap-y-6 empty:hidden"
+                >
+                  <ThreadPrimitive.Messages>
+                    {() => <ThreadMessage />}
+                  </ThreadPrimitive.Messages>
+                </div>
+
+                <ThreadPrimitive.ViewportFooter
+                  className={cn(
+                    "aui-thread-viewport-footer bg-background flex flex-col gap-4 overflow-visible pb-4 md:pb-6",
+                    !isEmpty && "sticky bottom-0 mt-auto rounded-t-xl",
+                  )}
+                >
+                  <ThreadScrollToBottom />
+                  <Composer />
+                  <AuiIf
+                    condition={(s) => isNewChatView(s) && s.composer.isEmpty}
+                  >
+                    <ThreadSuggestions />
+                  </AuiIf>
+                </ThreadPrimitive.ViewportFooter>
+              </div>
+            </ThreadPrimitive.Viewport>
+
+            {/* Drag overlay, visible only while a drag hovers the thread */}
+            <div className="pointer-events-none absolute inset-0 z-20 hidden place-items-center bg-background/70 backdrop-blur-[2px] group-data-[dragging=true]/dropzone:grid">
+              <div className="border-ring bg-background text-foreground flex flex-col items-center gap-1 rounded-2xl border-2 border-dashed px-8 py-6 shadow-lg">
+                <span className="text-sm font-medium">
+                  Drop files to add to this chat
+                </span>
+                <span className="text-muted-foreground text-xs">
+                  Parsed and encrypted on this device — nothing leaves the host
+                </span>
+              </div>
+            </div>
           </div>
-
-          <ThreadPrimitive.ViewportFooter
-            className={cn(
-              "aui-thread-viewport-footer bg-background flex flex-col gap-4 overflow-visible pb-4 md:pb-6",
-              !isEmpty && "sticky bottom-0 mt-auto rounded-t-xl",
-            )}
-          >
-            <ThreadScrollToBottom />
-            <Composer />
-            <AuiIf condition={(s) => isNewChatView(s) && s.composer.isEmpty}>
-              <ThreadSuggestions />
-            </AuiIf>
-          </ThreadPrimitive.ViewportFooter>
-        </div>
-      </ThreadPrimitive.Viewport>
+        </ComposerPrimitive.AttachmentDropzone>
+      </div>
     </ThreadPrimitive.Root>
   );
 };
@@ -229,22 +266,24 @@ const ThreadSuggestionItem: FC = () => {
 const Composer: FC = () => {
   return (
     <ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
-      <ComposerPrimitive.AttachmentDropzone asChild>
-        <div
-          data-slot="aui_composer-shell"
-          className="bg-background border-border/60 data-[dragging=true]:border-ring data-[dragging=true]:bg-accent/50 focus-within:border-border dark:border-muted-foreground/15 dark:bg-muted/30 dark:focus-within:border-muted-foreground/30 flex w-full flex-col gap-2 rounded-3xl border p-(--composer-padding) shadow-[0_4px_16px_-8px_rgba(0,0,0,0.08),0_1px_2px_rgba(0,0,0,0.04)] transition-[border-color,box-shadow] focus-within:shadow-[0_6px_24px_-8px_rgba(0,0,0,0.12),0_1px_2px_rgba(0,0,0,0.05)] data-[dragging=true]:border-dashed dark:shadow-none"
-        >
-          <ComposerAttachments />
-          <ComposerPrimitive.Input
-            placeholder="Send a message..."
-            className="aui-composer-input placeholder:text-muted-foreground/80 max-h-32 min-h-10 w-full resize-none bg-transparent px-2.5 py-1 text-base outline-none"
-            rows={1}
-            autoFocus
-            aria-label="Message input"
-          />
-          <ComposerAction />
-        </div>
-      </ComposerPrimitive.AttachmentDropzone>
+      {/* Drag-and-drop is handled by the thread-level AttachmentDropzone in
+          ThreadRoot (covers the whole chat, including this shell). Do not
+          re-wrap the shell in its own dropzone — capture-phase handlers on
+          nested dropzones would add each dropped file twice. */}
+      <div
+        data-slot="aui_composer-shell"
+        className="bg-background border-border/60 focus-within:border-border dark:border-muted-foreground/15 dark:bg-muted/30 dark:focus-within:border-muted-foreground/30 flex w-full flex-col gap-2 rounded-3xl border p-(--composer-padding) shadow-[0_4px_16px_-8px_rgba(0,0,0,0.08),0_1px_2px_rgba(0,0,0,0.04)] transition-[border-color,box-shadow] focus-within:shadow-[0_6px_24px_-8px_rgba(0,0,0,0.12),0_1px_2px_rgba(0,0,0,0.05)] dark:shadow-none"
+      >
+        <ComposerAttachments />
+        <ComposerPrimitive.Input
+          placeholder="Send a message..."
+          className="aui-composer-input placeholder:text-muted-foreground/80 max-h-32 min-h-10 w-full resize-none bg-transparent px-2.5 py-1 text-base outline-none"
+          rows={1}
+          autoFocus
+          aria-label="Message input"
+        />
+        <ComposerAction />
+      </div>
     </ComposerPrimitive.Root>
   );
 };
