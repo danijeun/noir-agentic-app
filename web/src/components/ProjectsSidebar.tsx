@@ -61,19 +61,26 @@ export const ProjectsSidebar: FC<{
     onChanged?.();
   };
 
-  // Clicking a project: select it (project overview in the main pane) and
-  // expand its chats; clicking it again while selected collapses/re-expands.
+  // Clicking a project row always navigates: open its overview in the main
+  // pane (even if it's already the active project — e.g. to get back from an
+  // open chat) and make sure its chat list is expanded. Collapsing is the
+  // chevron's job (toggleExpanded), so tidying the rail never navigates.
   const clickProject = (id: string) => {
+    setExpanded((prev) => new Set(prev).add(id));
+    void loadChats(id);
+    onSelect(id);
+  };
+
+  const toggleExpanded = (id: string) => {
     setExpanded((prev) => {
       const next = new Set(prev);
-      if (activeProjectId === id && next.has(id)) next.delete(id);
-      else next.add(id);
+      if (next.has(id)) next.delete(id);
+      else {
+        next.add(id);
+        void loadChats(id);
+      }
       return next;
     });
-    if (activeProjectId !== id) {
-      void loadChats(id);
-      onSelect(id);
-    }
   };
 
   const deleteChat = async (projectId: string, convId: string) => {
@@ -130,11 +137,21 @@ export const ProjectsSidebar: FC<{
               >
                 <Folder className="size-4 shrink-0" />
                 <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                <ChevronRight
-                  className={`size-3.5 shrink-0 transition-transform duration-200 ${
-                    isOpen ? "rotate-90" : ""
-                  }`}
-                />
+                <span
+                  role="button"
+                  aria-label={isOpen ? "Collapse chats" : "Expand chats"}
+                  className="hover:text-foreground -m-1 shrink-0 rounded p-1"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleExpanded(p.id);
+                  }}
+                >
+                  <ChevronRight
+                    className={`size-3.5 transition-transform duration-200 ${
+                      isOpen ? "rotate-90" : ""
+                    }`}
+                  />
+                </span>
               </button>
 
               {/* Slide-down chat list (grid-rows trick animates height) */}
