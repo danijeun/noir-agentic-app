@@ -35,9 +35,15 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from noir_agentic_demo.api.guards import RateLimiter, allowed_origin_hosts, check_origin
+from noir_agentic_demo.api.guards import (
+    RateLimiter,
+    allowed_origin_hosts,
+    check_origin,
+    is_public_deployment,
+)
 from noir_agentic_demo.auth.context import AuthContext
 from noir_agentic_demo.auth.local import LocalUserStore
+from noir_agentic_demo.auth.registry import SessionRegistry
 from noir_agentic_demo.auth.session import Session
 from noir_agentic_demo.conversations.store import TurnRecord
 from noir_agentic_demo.demo.explainer import ZONES, trust_banner
@@ -54,6 +60,15 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB per file
 MAX_UPLOAD_FILES = 10
 MAX_TASK_CHARS = 16_000
 MAX_IMPORT_TURNS = 2_000  # cap on a single imported conversation
+MAX_IMPORT_TURN_CHARS = 200_000  # per-turn content cap on an imported conversation
+
+# Whole-request body ceilings enforced by BodySizeLimitMiddleware (below), so a
+# single oversized request can never be read fully into memory before its
+# per-field caps run. JSON/urlencoded routes get a tight cap; multipart upload
+# routes get a larger one sized to the per-file/-count upload limits (the actual
+# per-file bytes are still bounded by _read_capped).
+MAX_JSON_BODY_BYTES = 16 * 1024 * 1024  # 16 MB — generous for imports, finite
+MAX_MULTIPART_BODY_BYTES = MAX_UPLOAD_FILES * MAX_UPLOAD_BYTES + 8 * 1024 * 1024
 
 # Credential-attempt rate limit (per client IP): generous enough for honest use,
 # tight enough to blunt brute-forcing. Applied to the sensitive auth POSTs.
@@ -100,7 +115,88 @@ def sensitive_auth(request: Request) -> None:
     check_origin(request)
     _auth_limiter.dependency(request)
 
+class BodySizeLimitMiddleware:
+    """Reject over-large request bodies before the app reads them into memory.
+
+    Pure ASGI so it can shed a request without buffering it (unlike a
+    BaseHTTPMiddleware). Two defenses: an upfront Content-Length check (covers
+    every honest client and most attacks), and a streaming byte counter for
+    chunked/unknown-length bodies. Multipart upload routes get a larger ceiling
+    than JSON routes. Returns 413 without ever invoking the downstream app."""
+
+    def __init__(self, app, json_limit: int, multipart_limit: int) -> None:
+        self.app = app
+        self._json = json_limit
+        self._multipart = multipart_limit
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        content_type = headers.get(b"content-type", b"").decode("latin-1").lower()
+        limit = self._multipart if content_type.startswith("multipart/") else self._json
+
+        cl = headers.get(b"content-length")
+        if cl is not None:
+            try:
+                if int(cl) > limit:
+                    await self._reject(send)
+                    return
+            except ValueError:
+                pass
+
+        # Missing/untrusted Content-Length: count bytes as they arrive and abort the
+        # moment the limit is passed, before the app has produced a response.
+        total = 0
+        exceeded = False
+
+        async def guarded_receive():
+            nonlocal total, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > limit:
+                    exceeded = True
+            return message
+
+        started = False
+
+        async def guarded_send(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, guarded_receive, guarded_send)
+        except Exception:
+            if exceeded and not started:
+                await self._reject(send)
+                return
+            raise
+        if exceeded and not started:
+            await self._reject(send)
+
+    @staticmethod
+    async def _reject(send) -> None:
+        await send({
+            "type": "http.response.start",
+            "status": 413,
+            "headers": [(b"content-type", b"application/json")],
+        })
+        await send({
+            "type": "http.response.body",
+            "body": b'{"detail":"request body too large"}',
+        })
+
+
 app = FastAPI(title="NOIR Agentic Layer")
+app.add_middleware(
+    BodySizeLimitMiddleware,
+    json_limit=MAX_JSON_BODY_BYTES,
+    multipart_limit=MAX_MULTIPART_BODY_BYTES,
+)
 
 # Same-origin in production (SPA served below). CORS is opened to localhost so a
 # Vite dev server (5173) can talk to this API during development, and to the
@@ -170,10 +266,22 @@ user_store = (
 # Same footgun guard as the conversation key: when auth is enabled (a real
 # deployment), the session-signing key must be provisioned, not auto-minted —
 # otherwise a restart silently invalidates every live session.
+_session_key = _env_key("NOIR_AUTH_SESSION_KEY", required=runner.auth.enabled)
+# Disk-backed session-generation registry (revocation backbone) only when auth is
+# a real deployment; otherwise the in-memory default keeps tests/local unchanged.
+_session_registry = (
+    SessionRegistry(
+        _session_key,
+        os.environ.get("NOIR_AUTH_SESSIONS_PATH", "auth_store/sessions.json.enc"),
+    )
+    if runner.auth.enabled
+    else None
+)
 auth = AuthContext(
     runner.auth,
-    _env_key("NOIR_AUTH_SESSION_KEY", required=runner.auth.enabled),
+    _session_key,
     user_store=user_store,
+    registry=_session_registry,
 )
 
 
@@ -283,8 +391,14 @@ def auth_callback(req: CallbackRequest, response: Response) -> dict:
 
 
 @app.post("/api/auth/logout")
-def auth_logout(response: Response) -> dict:
-    auth.sign_out(response)
+def auth_logout(request: Request, response: Response) -> dict:
+    # Resolve the caller best-effort (never 401 a logout) so we can revoke the
+    # session server-side, not just delete the browser cookie.
+    try:
+        sub = auth.current_user(request).sub
+    except HTTPException:
+        sub = None
+    auth.sign_out(response, sub=sub)
     return {"ok": True}
 
 
@@ -309,9 +423,19 @@ def auth_verify(req: TokenRequest) -> dict:
 
 @app.post("/api/auth/forgot", dependencies=[Depends(sensitive_auth)])
 def auth_forgot(req: EmailRequest) -> dict:
-    # Always 200 (no account-existence oracle). The reset token, when issued,
-    # is returned for the UI to show — never emailed.
-    return {"ok": True, "reset_token": auth.start_password_reset(req.email)}
+    # Always 200 (no account-existence oracle).
+    #
+    # On a LOCAL demo the reset token is returned for the UI to show (there is
+    # no email channel). On a PUBLIC deployment that would be an account-takeover
+    # oracle: any unauthenticated caller who knows a registered email would get a
+    # working reset token. So the token is generated-and-dropped there — the row
+    # is still marked for reset but the secret never leaves the host. Self-service
+    # reset is effectively disabled on public deployments; an authenticated user
+    # can still rotate via /api/auth/change-password.
+    token = auth.start_password_reset(req.email)
+    if is_public_deployment():
+        return {"ok": True}
+    return {"ok": True, "reset_token": token}
 
 
 @app.post("/api/auth/reset", dependencies=[Depends(sensitive_auth)])
@@ -503,6 +627,8 @@ def import_conversation(req: ImportRequest, space: UserSpace = Depends(user_spac
     new conversation. Bounded to keep an untrusted upload finite."""
     if len(req.turns) > MAX_IMPORT_TURNS:
         raise HTTPException(413, f"too many turns (max {MAX_IMPORT_TURNS})")
+    if any(len(t.content) > MAX_IMPORT_TURN_CHARS for t in req.turns):
+        raise HTTPException(413, f"a turn exceeds {MAX_IMPORT_TURN_CHARS} characters")
     meta = space.conversations.create(req.title or "Imported conversation")
     for turn in req.turns:
         # ts is re-stamped on append; preserve role/content/traces/doc_chunks/meta.
@@ -516,16 +642,32 @@ def import_conversation(req: ImportRequest, space: UserSpace = Depends(user_spac
 # (shared across the project's chats) or to a single CONVERSATION. Both are
 # served by the same EncryptedFileStore; the routes below just pick the store.
 # Upload/preview add NO new egress — bytes stay on the host (CLAUDE.md §2).
+async def _read_capped(f: UploadFile, limit: int) -> bytes:
+    """Read an upload in chunks, aborting as soon as it exceeds `limit`. A plain
+    `await f.read()` buffers the WHOLE body first, so a single oversized file is a
+    trivial OOM before any size check runs — this bounds peak memory to `limit`
+    (+ one chunk) per file instead."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await f.read(1024 * 1024)  # 1 MB at a time
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(
+                413, f"{f.filename or 'file'} exceeds {limit // (1024 * 1024)} MB"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _ingest(files: list[UploadFile], store) -> dict:
     if len(files) > MAX_UPLOAD_FILES:
         raise HTTPException(413, f"too many files (max {MAX_UPLOAD_FILES})")
     added = []
     for f in files:
-        data = await f.read()
-        if len(data) > MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                413, f"{f.filename or 'file'} exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB"
-            )
+        data = await _read_capped(f, MAX_UPLOAD_BYTES)
         added.append(store.add(f.filename or "upload", data, f.content_type or ""))
     # `added` lets the composer capture exactly the files from THIS upload (to
     # attach them to the outgoing turn) without racing on the full list.
@@ -533,10 +675,14 @@ async def _ingest(files: list[UploadFile], store) -> dict:
 
 
 def _files_payload(store, added=None) -> dict:
-    return {
-        "files": [m.model_dump() for m in store.documents],
+    files = [m.model_dump() for m in store.documents]  # _load runs first, so
+    return {                                           # `unreadable` is fresh
+        "files": files,
         "chunks": len(store),
         "added": [m.model_dump() for m in (added or [])],
+        # Encrypted blobs on disk that failed to decrypt (rotated NOIR_CONV_KEY /
+        # corruption) — the UI warns instead of letting files silently vanish.
+        "unreadable": store.unreadable,
     }
 
 
@@ -806,7 +952,16 @@ def chat(
             else:
                 holder["err"] = f"The Neural Crypto router returned an error (HTTP {status})."
         except Exception as exc:  # noqa: BLE001 — report to client, never leak content
-            holder["err"] = f"{type(exc).__name__}: {exc}"
+            # Do NOT surface the exception text to the browser: it can carry
+            # filesystem paths, hostnames, or library internals. Log it server-side
+            # (type only — never content) against a correlation id the user can
+            # quote, and hand the client an opaque message.
+            error_id = uuid.uuid4().hex[:8]
+            log.exception("chat episode failed [%s] (%s)", error_id, type(exc).__name__)
+            holder["err"] = (
+                "The request could not be completed due to an internal error "
+                f"(ref {error_id}). Please try again."
+            )
         finally:
             events.put(None)
 

@@ -5,7 +5,11 @@ from __future__ import annotations
 import pytest
 from fastapi import HTTPException
 
-from noir_agentic_demo.api.guards import RateLimiter, check_origin
+from noir_agentic_demo.api.guards import (
+    RateLimiter,
+    check_origin,
+    is_public_deployment,
+)
 
 
 class _Req:
@@ -47,3 +51,12 @@ def test_rate_limiter_is_per_key():
     rl.check("b")
     with pytest.raises(HTTPException):
         rl.check("a")
+
+
+def test_is_public_deployment_tracks_env(monkeypatch):
+    monkeypatch.delenv("NOIR_PUBLIC_ORIGIN", raising=False)
+    assert is_public_deployment() is False
+    monkeypatch.setenv("NOIR_PUBLIC_ORIGIN", "   ")  # blank/whitespace -> local
+    assert is_public_deployment() is False
+    monkeypatch.setenv("NOIR_PUBLIC_ORIGIN", "https://noir.example.com")
+    assert is_public_deployment() is True

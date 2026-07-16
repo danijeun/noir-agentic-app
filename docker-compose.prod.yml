@@ -24,6 +24,16 @@ services:
     # Single worker is mandatory (consent + per-user caches are process-local).
     # --limit-concurrency sheds load with 503s past a ceiling instead of letting
     # connections pile up unbounded; keep-alive trimmed so idle sockets release.
+    #
+    # --proxy-headers + --forwarded-allow-ips make uvicorn trust the fronting
+    # proxy's X-Forwarded-For, so request.client.host becomes the REAL client IP
+    # instead of the proxy's. Without this every request shares the proxy's IP and
+    # the per-IP credential rate limiter both fails to isolate attackers AND lets
+    # one bad actor lock all users out of auth. Set NOIR_FORWARDED_ALLOW_IPS to the
+    # proxy's source address(es) — NEVER "*", which would let any client spoof its
+    # IP via a forged header. Defaults to 127.0.0.1 (trust only a same-box proxy);
+    # for an OFF-box proxy you MUST set NOIR_FORWARDED_ALLOW_IPS to its address,
+    # or the forwarded headers are ignored and the rate limiter stays proxy-blind.
     command:
       - uvicorn
       - noir_agentic_demo.api.server:app
@@ -32,4 +42,6 @@ services:
       - "--workers=1"
       - "--limit-concurrency=128"
       - "--timeout-keep-alive=10"
+      - "--proxy-headers"
+      - "--forwarded-allow-ips=${NOIR_FORWARDED_ALLOW_IPS:-127.0.0.1}"
     restart: always

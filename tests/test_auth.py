@@ -125,6 +125,32 @@ def test_enabled_mode_requires_valid_cookie():
     assert got.sub == "u9"
 
 
+# ------------------------------------------ password-reset token disclosure
+def test_forgot_withholds_reset_token_on_public_deployment(monkeypatch):
+    """The reset token is an account-takeover oracle on a public deployment
+    (there is no email channel), so it must NOT be returned to an unauthenticated
+    caller there — only on a local demo."""
+    # Force the offline stub app BEFORE importing the server module (which builds
+    # a Runner at import) so this test never wires up a live router-backed client
+    # and never pollutes the module-scoped stub other server tests share.
+    monkeypatch.setenv("NOIR_BACKEND", "stub")
+    monkeypatch.setenv("NOIR_AUTH_ENABLED", "0")
+    from noir_agentic_demo.api import server
+
+    monkeypatch.setattr(server.auth, "start_password_reset", lambda _e: "secret-token")
+
+    # Local demo: token is surfaced for the UI to display.
+    monkeypatch.setattr(server, "is_public_deployment", lambda: False)
+    local = server.auth_forgot(server.EmailRequest(email="a@b.com"))
+    assert local == {"ok": True, "reset_token": "secret-token"}
+
+    # Public deployment: acknowledged but the token never leaves the host.
+    monkeypatch.setattr(server, "is_public_deployment", lambda: True)
+    public = server.auth_forgot(server.EmailRequest(email="a@b.com"))
+    assert public == {"ok": True}
+    assert "reset_token" not in public
+
+
 # ------------------------------------------------------- per-user isolation
 def test_user_spaces_are_isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(runner_mod, "CONVERSATIONS_ROOT", tmp_path / "conv")
@@ -141,3 +167,96 @@ def test_user_spaces_are_isolated(tmp_path, monkeypatch):
     # bob's store has no idea alice's conv_id exists
     with pytest.raises(FileNotFoundError):
         bob.conversations.append(meta.id, TurnRecord(role="user", content="intrude"))
+
+
+# --------------------------------------------------- session revocation (#2)
+def _pw_ctx(tmp_path):
+    """A password-enabled AuthContext with a disk-backed registry."""
+    from noir_agentic_demo.auth.local import LocalUserStore
+    from noir_agentic_demo.auth.registry import SessionRegistry
+
+    key = Fernet.generate_key()
+    settings = AuthSettings(enabled=True)
+    users = LocalUserStore(tmp_path / "users.json.enc", key)
+    registry = SessionRegistry(key, tmp_path / "sessions.json.enc")
+    return AuthContext(settings, key, user_store=users, registry=registry), settings
+
+
+class _RespStub:
+    """Captures Set-Cookie so we can replay the token as a request cookie."""
+
+    def __init__(self):
+        self.cookie = None
+
+    def set_cookie(self, name, value, **_kw):
+        self.cookie = (name, value)
+
+    def delete_cookie(self, *_a, **_kw):
+        pass
+
+
+def test_password_change_revokes_existing_sessions(tmp_path):
+    from fastapi import HTTPException
+
+    ctx, settings = _pw_ctx(tmp_path)
+    resp = _RespStub()
+    session, _ = ctx.sign_up("u@x.com", "password123", resp)
+    token = resp.cookie[1]
+    req = _FakeRequest({settings.cookie_name: token})
+
+    # Cookie works before the change.
+    assert ctx.current_user(req).sub == session.sub
+
+    # Changing the password must invalidate the already-issued cookie.
+    ctx.change_password(session.sub, "password123", "newpassword456")
+    with pytest.raises(HTTPException) as e:
+        ctx.current_user(req)
+    assert e.value.status_code == 401
+
+
+def test_logout_revokes_the_cookie_server_side(tmp_path):
+    from fastapi import HTTPException
+
+    ctx, settings = _pw_ctx(tmp_path)
+    resp = _RespStub()
+    session, _ = ctx.sign_up("u@x.com", "password123", resp)
+    token = resp.cookie[1]
+    req = _FakeRequest({settings.cookie_name: token})
+    assert ctx.current_user(req).sub == session.sub
+
+    ctx.sign_out(_RespStub(), sub=session.sub)  # revoke server-side
+    with pytest.raises(HTTPException):
+        ctx.current_user(req)  # a copied cookie can no longer be replayed
+
+
+def test_reset_revokes_existing_sessions(tmp_path):
+    from fastapi import HTTPException
+
+    ctx, settings = _pw_ctx(tmp_path)
+    resp = _RespStub()
+    session, _ = ctx.sign_up("u@x.com", "password123", resp)
+    old_token = resp.cookie[1]
+
+    # A password reset (attacker path) revokes the prior holder's token.
+    reset_token = ctx.start_password_reset("u@x.com")
+    ctx.reset_password(reset_token, "brandnew789")
+    req = _FakeRequest({settings.cookie_name: old_token})
+    with pytest.raises(HTTPException):
+        ctx.current_user(req)
+    assert ctx._sessions.generation(session.sub) >= 1
+
+
+def test_registry_generation_persists_to_disk(tmp_path):
+    """A bumped generation must survive a process restart, or a server bounce
+    would silently un-revoke every session."""
+    from noir_agentic_demo.auth.registry import SessionRegistry
+
+    key = Fernet.generate_key()
+    path = tmp_path / "sessions.json.enc"
+    reg = SessionRegistry(key, path)
+    reg.bump("sub-1")
+    reg.bump("sub-1")
+    assert reg.generation("sub-1") == 2
+
+    # Fresh instance over the same encrypted file sees the persisted value.
+    assert SessionRegistry(key, path).generation("sub-1") == 2

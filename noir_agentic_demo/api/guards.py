@@ -22,6 +22,16 @@ from fastapi import HTTPException, Request
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
+def is_public_deployment() -> bool:
+    """True when the bridge is fronted by a public origin (NOIR_PUBLIC_ORIGIN
+    set) rather than a single-user localhost demo. Used to lock down flows that
+    are only safe to self-serve on a trusted local box — notably the
+    password-reset token disclosure (there is no email channel, so on a public
+    deployment the token must NOT be handed back to an unauthenticated caller,
+    or anyone who knows an email could take the account over)."""
+    return bool(os.environ.get("NOIR_PUBLIC_ORIGIN", "").strip())
+
+
 def allowed_origin_hosts() -> set[str]:
     """The hostnames a same-origin browser POST may carry. Always localhost (dev
     + same-box); extended by NOIR_PUBLIC_ORIGIN so the app works behind the URL
