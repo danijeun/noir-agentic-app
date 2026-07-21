@@ -201,3 +201,116 @@ def test_stream_does_not_retry_4xx(monkeypatch):
     with pytest.raises(Exception):
         RouterClient(_cfg()).complete_streaming(_req(), lambda _t: None)
     assert route.call_count == 1  # 400 is never retried
+
+
+# --- in-stream error frames (live router outage, 2026-07-21) -----------------
+# The router reports a generation failure IN-BAND: HTTP 200, an opening role
+# delta, then an error OBJECT as a data frame, then [DONE]. The SDK surfaces
+# that frame as a chunk with no `choices`, so every reader used to skip it and
+# the stream simply ended empty — producing a blank answer with 0 tokens instead
+# of an outage. This is the verbatim body captured from api.oppyai.com.
+_ERROR_SSE = (
+    'data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":null,'
+    '"index":0}],"created":1784655571,"id":"chatcmpl-x","model":"nemotron3-super",'
+    '"object":"chat.completion.chunk"}\n\n'
+    'data: {"code":500,"message":"internal server error: bridge '
+    'apply_core_results staging failed: step_id=1 seq_len=17 bridge-step-error: '
+    'AssertionError: ","object":"error","type":"InternalServerError"}\n\n'
+    "data: [DONE]\n\n"
+)
+
+
+@pytest.fixture
+def _no_backoff(monkeypatch):
+    """Retries are correct here (500 is retryable) but we don't want the waits."""
+    import noir_agentic_demo.model_client.client as mod
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+
+@respx.mock
+def test_in_stream_error_frame_raises_instead_of_returning_empty(_no_backoff):
+    respx.post(f"{BASE}/chat/completions").mock(
+        return_value=httpx.Response(
+            200, text=_ERROR_SSE, headers={"content-type": "text/event-stream"}
+        )
+    )
+    client = RouterClient(_cfg())
+    with pytest.raises(Exception) as exc:  # openai.APIStatusError
+        client.complete_streaming(_req(), lambda _t: None)
+    assert getattr(exc.value, "status_code", None) == 500
+    assert "bridge" in str(exc.value)
+
+
+@respx.mock
+def test_in_stream_error_is_retried_then_surfaces(_no_backoff):
+    route = respx.post(f"{BASE}/chat/completions").mock(
+        return_value=httpx.Response(
+            200, text=_ERROR_SSE, headers={"content-type": "text/event-stream"}
+        )
+    )
+    client = RouterClient(_cfg())
+    with pytest.raises(Exception):
+        client.complete_streaming(_req(), lambda _t: None)
+    # 500 is retryable, so the whole generation is re-issued before giving up.
+    assert route.call_count > 1
+
+
+@respx.mock
+def test_a_healthy_stream_still_works(_no_backoff):
+    good = (
+        'data: {"choices":[{"delta":{"content":"hel"},"index":0}],"id":"x",'
+        '"created":0,"model":"m","object":"chat.completion.chunk"}\n\n'
+        'data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop",'
+        '"index":0}],"id":"x","created":0,"model":"m",'
+        '"object":"chat.completion.chunk"}\n\n'
+        "data: [DONE]\n\n"
+    )
+    respx.post(f"{BASE}/chat/completions").mock(
+        return_value=httpx.Response(
+            200, text=good, headers={"content-type": "text/event-stream"}
+        )
+    )
+    resp = RouterClient(_cfg()).complete_streaming(_req(), lambda _t: None)
+    assert resp.content == "hello"
+
+
+# --- health probe must exercise GENERATION, not just reachability -----------
+def _models_ok():
+    return respx.get(f"{BASE}/models").mock(
+        return_value=httpx.Response(
+            200, json={"object": "list",
+                       "data": [{"id": MODEL_ID, "object": "model"}]}
+        )
+    )
+
+
+@respx.mock
+def test_health_is_red_when_generation_fails_but_models_works():
+    """The 2026-07-21 outage: /v1/models green, every generation 500."""
+    _models_ok()
+    respx.post(f"{BASE}/chat/completions").mock(
+        return_value=httpx.Response(500, json={"code": 500, "message": "bridge ..."})
+    )
+    ok, detail = RouterClient(_cfg()).health_detail()
+    assert ok is False
+    assert "GENERATION" in detail
+
+
+@respx.mock
+def test_health_green_requires_generation_to_succeed():
+    _models_ok()
+    respx.post(f"{BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=_ok_payload())
+    )
+    ok, detail = RouterClient(_cfg()).health_detail()
+    assert ok is True
+    assert "generation OK" in detail
+
+
+@respx.mock
+def test_shallow_health_skips_the_generation_probe():
+    _models_ok()
+    route = respx.post(f"{BASE}/chat/completions")
+    ok, _ = RouterClient(_cfg()).health_detail(deep=False)
+    assert ok is True
+    assert route.call_count == 0

@@ -136,6 +136,53 @@ class RouterClient:
         ]
         return out or None
 
+    @staticmethod
+    def _raise_for_stream_error(chunk: object) -> None:
+        """Surface a mid-stream router failure as a real APIStatusError.
+
+        The router reports a generation failure IN-BAND: the HTTP response is a
+        normal 200 stream whose second frame is an error object rather than a
+        delta, e.g.
+
+            data: {"choices":[{"delta":{"role":"assistant"},...}]}
+            data: {"code":500,"message":"internal server error: bridge
+                   apply_core_results staging failed: ... AssertionError: ",
+                   "object":"error","type":"InternalServerError"}
+            data: [DONE]
+
+        The SDK hands that frame over as a chunk with no `choices`, so every
+        reader treated it as "nothing to forward" and the stream ended empty.
+        The episode then produced a blank answer with `usage` back-computed from
+        an empty string — surfacing to the user as a 0-token, 3.5s
+        "(no answer could be synthesized...)" instead of an outage (diagnosed
+        2026-07-21, live router returning this for 100% of generations).
+
+        Raising here puts the failure back on the normal path: 5xx is retryable
+        (retry.RETRYABLE_STATUS), so `_stream_with_retries` re-issues, and a
+        persistent outage reaches the API bridge as an APIStatusError that
+        server.py already renders as "router temporarily unavailable"."""
+        if getattr(chunk, "choices", None):
+            return  # ordinary delta
+        is_error = getattr(chunk, "object", None) == "error" or (
+            getattr(chunk, "code", None) is not None
+            and getattr(chunk, "message", None) is not None
+        )
+        if not is_error:
+            return  # e.g. a usage-only or keep-alive frame
+        status = getattr(chunk, "code", None)
+        if not isinstance(status, int) or not 400 <= status <= 599:
+            status = 500
+        # Message text only — codes/messages are router diagnostics, never
+        # prompt content (CLAUDE.md §2.4).
+        detail = str(getattr(chunk, "message", "") or "router stream error")
+        raise openai.APIStatusError(
+            detail,
+            response=httpx.Response(
+                status, request=httpx.Request("POST", "/v1/chat/completions")
+            ),
+            body=None,
+        )
+
     def _stream_with_retries(
         self, kwargs: dict, on_delta: Callable[[object], bool]
     ) -> None:
@@ -152,6 +199,9 @@ class RouterClient:
             try:
                 stream = self._sdk.chat.completions.create(**kwargs)
                 for chunk in stream:
+                    # An in-band error frame must abort the stream, not be
+                    # silently skipped as a chunk with no choices.
+                    self._raise_for_stream_error(chunk)
                     emitted = on_delta(chunk) or emitted
                 return
             except (openai.APIStatusError, httpx.HTTPStatusError, openai.APIError,
@@ -281,15 +331,20 @@ class RouterClient:
     def health(self) -> bool:
         return self.health_detail()[0]
 
-    def health_detail(self) -> tuple[bool, str]:
+    def health_detail(self, *, deep: bool = True) -> tuple[bool, str]:
         # The hosted router does not expose /healthz (it 404s); /v1/models is the
         # reliable, auth-checked liveness probe through the same SDK path. Returns
         # (ok, human-legible reason) so callers can fail loud — e.g. distinguish a
         # 502 upstream outage (router/core down) from a rejected key. Counts/codes
         # only; never echoes a response body (CLAUDE.md §2.4).
+        #
+        # `deep` (default ON) additionally runs a 1-token GENERATION. Reachability
+        # alone is not health: on 2026-07-21 the router served /v1/models happily
+        # while failing 100% of generations ("bridge apply_core_results staging
+        # failed ... AssertionError"), so this probe reported green through a total
+        # outage. The generation probe is what actually exercises router→core.
         try:
             self._sdk.models.list()
-            return True, "router reachable — API key accepted"
         except openai.APIStatusError as exc:
             status = exc.status_code
             if status in (502, 503, 504):
@@ -302,3 +357,27 @@ class RouterClient:
             return False, f"router error (HTTP {status})."
         except Exception as exc:  # noqa: BLE001 — any failure means "not reachable"
             return False, f"router unreachable — {type(exc).__name__}."
+
+        if not deep:
+            return True, "router reachable — API key accepted"
+        # Smallest possible generation: 1 token, no thinking, no retries (a health
+        # probe must report the CURRENT state, not spend 15s backing off).
+        try:
+            self._sdk.chat.completions.create(
+                model=self._cfg.model,
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=1,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                # Short, bounded: a health probe must answer fast or say "down".
+                timeout=httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0),
+            )
+        except openai.APIStatusError as exc:
+            return False, (
+                f"router reachable but GENERATION is failing (HTTP "
+                f"{exc.status_code}) — upstream router/core fault. Chat will not work."
+            )
+        except Exception as exc:  # noqa: BLE001
+            return False, (
+                f"router reachable but generation failed — {type(exc).__name__}."
+            )
+        return True, "router reachable — API key accepted, generation OK"

@@ -68,5 +68,7 @@ class StubClient:
     def health(self) -> bool:
         return True
 
-    def health_detail(self) -> tuple[bool, str]:
+    def health_detail(self, *, deep: bool = True) -> tuple[bool, str]:
+        # `deep` accepted for signature parity with ModelClient (the offline stub
+        # has no router to probe).
         return True, "stub backend (offline)"
