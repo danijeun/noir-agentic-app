@@ -21,8 +21,14 @@ export const ChatFilesBar: FC<{ convId?: string; refreshKey?: number }> = ({
       return;
     }
     void (async () => {
-      const r = await api.listFiles(`/api/conversations/${convId}`);
-      setCount(r.files.length);
+      // A non-2xx now rejects (api.ApiError); this bar is ambient UI, so a
+      // failure just means "show nothing" rather than an unhandled rejection.
+      try {
+        const r = await api.listFiles(`/api/conversations/${convId}`);
+        setCount(r.files?.length ?? 0);
+      } catch {
+        setCount(0);
+      }
     })();
   }, [convId, refreshKey]);
 

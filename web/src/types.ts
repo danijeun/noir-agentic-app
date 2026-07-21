@@ -79,6 +79,9 @@ export type FilesPayload = {
   chunks: number;
   // The files created by THIS upload request (empty for list/delete responses).
   added?: StoredFileMeta[];
+  // Encrypted blobs on disk that failed to decrypt (rotated key / corruption).
+  // Surfaced as a warning so files never just silently vanish from the list.
+  unreadable?: number;
 };
 
 export interface Turn {

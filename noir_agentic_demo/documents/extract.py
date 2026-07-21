@@ -22,6 +22,19 @@ _TEXT_EXTS = {
 }
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp"}
 
+# Known binary formats we have no parser for. Reading these "as text" yields
+# mojibake chunks that pollute retrieval while looking ingested — an honest
+# note lets the UI (and the file manifest) say the content is unreadable.
+_UNSUPPORTED_EXTS = {
+    ".xlsx", ".xls", ".pptx", ".ppt", ".doc", ".odt", ".ods", ".odp",
+    ".zip", ".gz", ".tar", ".rar", ".7z", ".exe", ".dll", ".so", ".bin",
+    ".mp3", ".mp4", ".wav", ".mov", ".avi",
+}
+
+# Fallback binary sniff for unknown extensions: if this fraction of the decoded
+# text is U+FFFD replacement characters, it was never text to begin with.
+_BINARY_REPLACEMENT_RATIO = 0.10
+
 
 def extract(name: str, data: bytes) -> ExtractedDoc:
     """Dispatch on file extension. Always returns an ExtractedDoc; failures and
@@ -35,6 +48,8 @@ def extract(name: str, data: bytes) -> ExtractedDoc:
             text, note = _extract_docx(data)
         elif ext in _IMAGE_EXTS:
             text, note = "", "image file — no embedded text (local OCR not enabled)"
+        elif ext in _UNSUPPORTED_EXTS:
+            text, note = "", f"unsupported format ({ext}) — content not readable"
         else:
             # Default: treat as text. Covers _TEXT_EXTS and unknown extensions.
             text, note = _extract_text(data, ext)
@@ -49,6 +64,12 @@ def extract(name: str, data: bytes) -> ExtractedDoc:
 
 def _extract_text(data: bytes, ext: str) -> tuple[str, str]:
     text = data.decode("utf-8", errors="replace")
+    if (
+        ext not in _TEXT_EXTS
+        and text
+        and text.count("�") / len(text) > _BINARY_REPLACEMENT_RATIO
+    ):
+        return "", "binary file — no extractable text"
     note = "" if ext in _TEXT_EXTS else "read as plain text"
     return text, note
 

@@ -46,9 +46,20 @@ export const MessageFileChips: FC<{
               <span className="block truncate text-sm font-medium">
                 {f.name}
               </span>
-              <span className="text-muted-foreground block truncate text-xs">
-                {f.note || `${f.n_chars.toLocaleString()} chars`}
-              </span>
+              {/* Zero extracted text = the assistant can't read the content;
+                  amber so the chip doesn't silently look usable. */}
+              {f.n_chars === 0 ? (
+                <span
+                  className="block truncate text-xs text-amber-600 dark:text-amber-400"
+                  title={f.note}
+                >
+                  {f.note || "no extractable text"}
+                </span>
+              ) : (
+                <span className="text-muted-foreground block truncate text-xs">
+                  {f.note || `${f.n_chars.toLocaleString()} chars`}
+                </span>
+              )}
             </span>
             <Eye className="text-muted-foreground size-4 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
           </button>

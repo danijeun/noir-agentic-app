@@ -15,6 +15,7 @@ core only as IND-protected embeddings through the router — never as raw egress
 Preview serves bytes straight from the local encrypted blob: no network."""
 from __future__ import annotations
 
+import logging
 import mimetypes
 import uuid
 from pathlib import Path
@@ -31,6 +32,8 @@ from noir_agentic_demo.documents.types import (
 )
 from noir_agentic_demo.documents.rank import bm25_rank
 
+log = logging.getLogger("noir.documents")
+
 
 class EncryptedFileStore:
     """Per-scope (project or conversation) encrypted file store with Jaccard
@@ -41,6 +44,10 @@ class EncryptedFileStore:
         self._fernet = Fernet(key)
         # Lazy in-memory index of StoredFiles, loaded from disk on first use.
         self._files: dict[str, StoredFile] | None = None
+        # Files on disk that failed to decrypt/parse on load (rotated
+        # NOIR_CONV_KEY, corruption). Surfaced to the UI so they never just
+        # silently vanish from the list. Counts only, never content.
+        self.unreadable = 0
 
     # ----------------------------------------------------------- paths/io
     def _meta_path(self, file_id: str) -> Path:
@@ -52,14 +59,23 @@ class EncryptedFileStore:
     def _load(self) -> dict[str, StoredFile]:
         if self._files is None:
             files: dict[str, StoredFile] = {}
+            failed = 0
             if self._root.is_dir():
                 for path in self._root.glob("*.json.enc"):
                     try:
                         raw = self._fernet.decrypt(path.read_bytes())
                         f = StoredFile.model_validate_json(raw)
                     except Exception:
-                        continue  # unreadable (rotated key / corruption) — skip
+                        failed += 1  # rotated key / corruption — skip but COUNT
+                        continue
                     files[f.id] = f
+            if failed:
+                # Counts + store path only, never content (CLAUDE.md §2.4).
+                log.warning(
+                    "%d encrypted file(s) under %s could not be decrypted — "
+                    "was NOIR_CONV_KEY rotated?", failed, self._root,
+                )
+            self.unreadable = failed
             self._files = files
         return self._files
 
@@ -114,14 +130,25 @@ class EncryptedFileStore:
             for c in f.chunks:
                 yield f, c
 
-    def retrieve(self, query: str, k: int = 6, boost: float = 1.0) -> list[RetrievedChunk]:
+    def retrieve(
+        self, query: str, k: int = 6, boost: float = 1.0, aux_query: str = ""
+    ) -> list[RetrievedChunk]:
         """Top-k chunks across all files, by BM25 (+ light query expansion).
         `boost` scales the score (used to weight conversation files over project
-        files in the composite source). Zero-score chunks are dropped."""
+        files in the composite source). Zero-score chunks are dropped.
+        `aux_query` folds recent-conversation terms in at reduced weight."""
         chunks = [c for _f, c in self._chunks()]
         return [
             RetrievedChunk(doc=c.doc, index=c.index, text=c.text, score=score)
-            for score, c in bm25_rank(chunks, query, k, boost=boost)
+            for score, c in bm25_rank(chunks, query, k, boost=boost, aux_query=aux_query)
+        ]
+
+    def all_chunks(self) -> list[RetrievedChunk]:
+        """Every chunk in file order, unscored. Backs the controller's
+        small-corpus full include and its empty-retrieval fallback."""
+        return [
+            RetrievedChunk(doc=c.doc, index=c.index, text=c.text, score=0.0)
+            for _f, c in self._chunks()
         ]
 
     @property

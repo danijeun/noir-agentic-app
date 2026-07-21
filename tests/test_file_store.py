@@ -86,3 +86,27 @@ def test_project_store_crud_and_files(tmp_path):
 
     ps.delete(p.id)
     assert ps.get(p.id) is None and ps.list() == []
+
+
+def test_all_chunks_spans_files_and_composite_orders_project_first(tmp_path):
+    project = make_store(tmp_path, "project")
+    conv = make_store(tmp_path, "conv")
+    project.add("shared.txt", b"Project-wide style guide content.", "text/plain")
+    conv.add("local.txt", b"Conversation-only draft content.", "text/plain")
+
+    assert {c.doc for c in project.all_chunks()} == {"shared.txt"}
+    combined = CompositeDocumentSource(project, conv).all_chunks()
+    assert [c.doc for c in combined] == ["shared.txt", "local.txt"]
+    assert all(c.score == 0.0 for c in combined)  # unscored by design
+
+
+def test_decrypt_failures_are_counted_not_silent(tmp_path):
+    root = tmp_path / "files"
+    store = EncryptedFileStore(root, Fernet.generate_key())
+    store.add("keep.txt", b"readable content here", "text/plain")
+    # A second store on the same directory with a DIFFERENT key: its view must
+    # count the now-undecryptable file instead of silently dropping it.
+    other = EncryptedFileStore(root, Fernet.generate_key())
+    assert other.list() == []
+    assert other.unreadable == 1
+    assert store.unreadable == 0

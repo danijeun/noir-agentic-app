@@ -36,14 +36,33 @@ class CompositeDocumentSource:
             len(self._conversation) if self._conversation else 0
         )
 
-    def retrieve(self, query: str, k: int = 6) -> list[RetrievedChunk]:
+    def retrieve(
+        self, query: str, k: int = 6, aux_query: str = ""
+    ) -> list[RetrievedChunk]:
         hits: list[RetrievedChunk] = []
         if self._project:
-            hits.extend(self._project.retrieve(query, k=k, boost=1.0))
+            hits.extend(
+                self._project.retrieve(query, k=k, boost=1.0, aux_query=aux_query)
+            )
         if self._conversation:
-            hits.extend(self._conversation.retrieve(query, k=k, boost=self._boost))
+            hits.extend(
+                self._conversation.retrieve(
+                    query, k=k, boost=self._boost, aux_query=aux_query
+                )
+            )
         hits.sort(key=lambda r: r.score, reverse=True)
         return hits[:k]
+
+    def all_chunks(self) -> list[RetrievedChunk]:
+        """Every chunk (project files first, then conversation files), unscored.
+        Backs the controller's small-corpus full include and its
+        empty-retrieval fallback."""
+        chunks: list[RetrievedChunk] = []
+        if self._project:
+            chunks.extend(self._project.all_chunks())
+        if self._conversation:
+            chunks.extend(self._conversation.all_chunks())
+        return chunks
 
     @property
     def documents(self) -> list[StoredFileMeta]:

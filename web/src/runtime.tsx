@@ -11,6 +11,7 @@ import {
   listConversations,
   createConversation,
   deleteConversation,
+  patchConversation,
   truncateConversation,
 } from "./api";
 import { createDocumentAttachmentAdapter } from "./attachments";
@@ -157,6 +158,11 @@ export function useNoirRuntime(
   // Files uploaded via the composer "+" that haven't been bound to a turn yet.
   // The attachment adapter pushes here on send; runTask drains it onto the
   // outgoing user message (for inline chips) and forwards the IDs to /api/chat.
+  // Ordering is guaranteed by assistant-ui's composer core (verified against
+  // @assistant-ui/core base-composer-runtime-core.js, v0.14.x): send() does
+  // `attachments: await Promise.all(adapter.send(...))` BEFORE handleSend
+  // dispatches onNew, so every upload has completed (and pushed here) before
+  // runTask reads this ref — the chat request can never race an upload.
   const pendingFilesRef = useRef<StoredFileMeta[]>([]);
   const addPendingFile = useCallback((m: StoredFileMeta) => {
     pendingFilesRef.current = [...pendingFilesRef.current, m];
@@ -484,6 +490,16 @@ export function useNoirRuntime(
         onSwitchToThread: async (id) => {
           onUnfiledThreadOpened();
           await switchToThread(id);
+        },
+        onRename: async (id, newTitle) => {
+          const title = newTitle.trim();
+          if (!title) return;
+          // Optimistic: reflect the new title immediately, then persist.
+          setThreads((prev) =>
+            prev.map((t) => (t.id === id ? { ...t, title } : t)),
+          );
+          await patchConversation(id, { title });
+          await refreshThreads();
         },
         onDelete: async (id) => {
           await deleteConversation(id);

@@ -32,6 +32,11 @@ PRF_DOCS = 3  # top chunks mined for expansion terms
 PRF_TERMS = 8  # expansion terms added to the query
 PRF_WEIGHT = 0.4  # downweight of expansion terms vs. the original query
 
+# Auxiliary-context terms (recent conversation turns folded into retrieval so a
+# follow-up like "and the exact number?" still finds the chunks its antecedent
+# turn was about). Downweighted below PRF so the CURRENT question dominates.
+AUX_WEIGHT = 0.35
+
 # Very small stopword set: terms this common carry ~no retrieval signal and only
 # pollute pseudo-relevance expansion. IDF already neutralizes them for scoring;
 # this mainly keeps the expanded query clean.
@@ -120,15 +125,27 @@ class BM25Index:
         return expanded
 
     def rank(
-        self, query: str, k: int, *, boost: float = 1.0, expand: bool = True
+        self,
+        query: str,
+        k: int,
+        *,
+        boost: float = 1.0,
+        expand: bool = True,
+        aux_query: str = "",
     ) -> list[tuple[float, C]]:
         """Top-k (score, chunk), highest first. Zero-score chunks are dropped so
         an unrelated upload contributes nothing. `boost` scales every score
-        (used to weight conversation files over project files)."""
+        (used to weight conversation files over project files). `aux_query`
+        carries recent-conversation text whose terms join at AUX_WEIGHT — an
+        anaphoric follow-up shares no terms with the document, so without the
+        prior turn's vocabulary it would rank everything zero."""
         q_terms = [t for t in _terms(query) if t not in _STOPWORDS] or _terms(query)
         if not q_terms or not self._chunks:
             return []
         query_weights: dict[str, float] = {t: 1.0 for t in q_terms}
+        for t in _terms(aux_query):
+            if t not in query_weights and t not in _STOPWORDS:
+                query_weights[t] = AUX_WEIGHT
         if expand:
             query_weights = self._expand(query_weights)
         scored = (
@@ -142,7 +159,7 @@ class BM25Index:
 
 
 def bm25_rank(
-    chunks: Iterable[C], query: str, k: int, *, boost: float = 1.0
+    chunks: Iterable[C], query: str, k: int, *, boost: float = 1.0, aux_query: str = ""
 ) -> list[tuple[float, C]]:
     """Convenience one-call BM25 (+ expansion) over a chunk iterable."""
-    return BM25Index(list(chunks)).rank(query, k, boost=boost)
+    return BM25Index(list(chunks)).rank(query, k, boost=boost, aux_query=aux_query)

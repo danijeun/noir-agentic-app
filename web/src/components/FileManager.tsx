@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FC } from "react";
-import { FileText, Trash2, Upload, Eye } from "lucide-react";
+import { FileText, Trash2, Upload, Eye, TriangleAlert } from "lucide-react";
 import * as api from "@/api";
+import { describeError } from "@/api";
 import type { StoredFileMeta } from "@/types";
 import { FilePreviewDialog } from "./FilePreviewDialog";
 
@@ -16,16 +17,27 @@ export const FileManager: FC<{
 }> = ({ base, refreshKey, emptyHint }) => {
   const [files, setFiles] = useState<StoredFileMeta[]>([]);
   const [chunks, setChunks] = useState(0);
+  const [unreadable, setUnreadable] = useState(0);
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [preview, setPreview] = useState<StoredFileMeta | null>(null);
+  // Last upload/list failure, shown inline. Without this a non-2xx response was
+  // parsed as a success payload and `undefined` landed in `files`, crashing the
+  // render below on `files.length` (see api.ts ApiError).
+  const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
     if (!base) return;
-    const r = await api.listFiles(base);
-    setFiles(r.files);
-    setChunks(r.chunks);
+    try {
+      const r = await api.listFiles(base);
+      setFiles(r.files ?? []);
+      setChunks(r.chunks ?? 0);
+      setUnreadable(r.unreadable ?? 0);
+      setError(null);
+    } catch (e) {
+      setError(describeError(e, "Could not load the file list."));
+    }
   }, [base]);
 
   useEffect(() => {
@@ -38,8 +50,13 @@ export const FileManager: FC<{
       setBusy(true);
       try {
         const r = await api.uploadFiles(base, picked);
-        setFiles(r.files);
-        setChunks(r.chunks);
+        setFiles(r.files ?? []);
+        setChunks(r.chunks ?? 0);
+        setUnreadable(r.unreadable ?? 0);
+        setError(null);
+      } catch (e) {
+        // Keep the previously-listed files on screen; just report the failure.
+        setError(describeError(e, "Upload failed."));
       } finally {
         setBusy(false);
         if (inputRef.current) inputRef.current.value = "";
@@ -81,8 +98,11 @@ export const FileManager: FC<{
     setBusy(true);
     try {
       const r = await api.deleteFile(base, id);
-      setFiles(r.files);
-      setChunks(r.chunks);
+      setFiles(r.files ?? []);
+      setChunks(r.chunks ?? 0);
+      setError(null);
+    } catch (e) {
+      setError(describeError(e, "Could not remove that file."));
     } finally {
       setBusy(false);
     }
@@ -101,6 +121,28 @@ export const FileManager: FC<{
           ? (emptyHint ?? "No files yet.")
           : `${files.length} file(s) · ${chunks} chunk(s), host-local only`}
       </div>
+      {unreadable > 0 && (
+        <div className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+          <TriangleAlert className="size-3.5 shrink-0" />
+          {unreadable} stored file{unreadable === 1 ? "" : "s"} could not be
+          decrypted (was the encryption key changed?) and {unreadable === 1 ? "is" : "are"} not listed.
+        </div>
+      )}
+      {error && (
+        <div
+          role="alert"
+          className="flex items-start gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400"
+        >
+          <TriangleAlert className="mt-px size-3.5 shrink-0" />
+          <span className="flex-1">{error}</span>
+          <button
+            className="shrink-0 underline underline-offset-2 opacity-70 hover:opacity-100"
+            onClick={() => setError(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       <input
         ref={inputRef}
         type="file"
@@ -139,9 +181,22 @@ export const FileManager: FC<{
               <div className="truncate text-sm" title={f.name}>
                 {f.name}
               </div>
-              <div className="text-muted-foreground text-xs">
-                {f.note || `${f.n_chars} chars`}
-              </div>
+              {/* No extracted text = the assistant cannot read this file's
+                  content (image / scanned PDF / unsupported format). Flag it
+                  in amber so the upload doesn't LOOK usable when it isn't. */}
+              {f.n_chars === 0 ? (
+                <div className="flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400">
+                  <TriangleAlert className="size-3 shrink-0" />
+                  <span className="truncate" title={f.note}>
+                    {f.note || "no extractable text"} — the assistant can't read
+                    this file's content
+                  </span>
+                </div>
+              ) : (
+                <div className="text-muted-foreground text-xs">
+                  {f.note || `${f.n_chars} chars`}
+                </div>
+              )}
             </div>
             <button
               className="text-muted-foreground hover:text-foreground"

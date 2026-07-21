@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types --test tests/markdown-math.test.mjs"
+    "test": "node --experimental-strip-types --test tests/markdown-math.test.mjs tests/api-errors.test.mjs"
   },
   "dependencies": {
     "@assistant-ui/react": "^0.14.18",

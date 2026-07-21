@@ -111,3 +111,120 @@ def test_remove_evicts_document_and_chunks():
     assert store.retrieve("alpha widget") == []
 
     assert store.remove("a.txt") is False  # already gone
+
+
+# --- file-recognition fixes (docs/file-recognition-plan.md P0+P1) ------------
+
+
+def test_generic_query_small_file_still_reaches_prompt():
+    # "summarize this file" shares no terms with the document, so BM25 alone
+    # retrieves nothing; the small-corpus full include must carry it anyway.
+    store = DocumentStore()
+    store.add("report.txt", b"Revenue grew 14 percent. Churn fell to 3.1 percent.")
+    stub = StubClient(script=["ANSWER: it is a revenue report."])
+    result = LoopController(stub).run("summarize this file", documents=store)
+    prompt_text = " ".join(m.content for m in stub.requests[0].messages)
+    assert "Revenue grew 14 percent" in prompt_text
+    assert result.doc_chunks and result.doc_chunks[0].doc == "report.txt"
+
+
+def test_zero_recall_on_large_corpus_falls_back_to_leading_chunks():
+    store = DocumentStore()
+    filler_a = "Infrastructure spending review with vendor audits. " * 300
+    filler_b = "Hiring roadmap covering Berlin office growth targets. " * 300
+    store.add("a.txt", filler_a.encode())
+    store.add("b.txt", filler_b.encode())
+    ctl = LoopController(StubClient())
+    # corpus is way past the full-include budget, and the (Spanish) query has
+    # zero term overlap — ranking returns nothing, so leading chunks must.
+    assert sum(len(c.text) for c in store.all_chunks()) > ctl._cfg.doc_full_include_chars
+    assert store.retrieve("que dice el archivo?", k=10) == []
+    chunks = ctl._retrieve_documents("que dice el archivo?", store)
+    assert chunks and len(chunks) <= ctl._cfg.doc_chunks_k
+    # round-robin: every file is represented, starting from each file's lead
+    assert {c.doc for c in chunks} == {"a.txt", "b.txt"}
+    assert {(c.doc, c.index) for c in chunks[:2]} == {("a.txt", 0), ("b.txt", 0)}
+
+
+def test_manifest_lists_files_and_flags_unreadable_ones():
+    store = DocumentStore()
+    store.add("photo.png", b"\x89PNG\r\n")  # image: no extractable text
+    stub = StubClient(script=["ANSWER: I can see photo.png but cannot read it."])
+    result = LoopController(stub).run("what is in the image?", documents=store)
+    prompt_text = " ".join(m.content for m in stub.requests[0].messages)
+    assert "ATTACHED FILES" in prompt_text
+    assert "photo.png" in prompt_text
+    assert "no embedded text" in prompt_text  # extraction note reaches the model
+    assert result.doc_chunks == []  # nothing retrievable, but the file is known
+
+
+def test_empty_store_produces_no_manifest():
+    stub = StubClient(script=["ANSWER: ok"])
+    LoopController(stub).run("hello", documents=DocumentStore())
+    prompt_text = " ".join(m.content for m in stub.requests[0].messages)
+    assert "ATTACHED FILES" not in prompt_text
+
+
+def test_converse_turn_with_files_routes_to_auto():
+    # A bare pleasantry normally takes the converse fast-path, which cannot see
+    # documents — with files present the controller must fall through to auto.
+    store = DocumentStore()
+    store.add("notes.txt", b"Meeting notes: ship the beta on Friday.")
+    stub = StubClient(script=["ANSWER: your notes say ship Friday."])
+    result = LoopController(stub).run("thanks", documents=store)
+    prompt_text = " ".join(m.content for m in stub.requests[0].messages)
+    assert "ATTACHED FILES" in prompt_text  # not the converse path
+    assert result.doc_chunks  # documents reached the episode
+
+
+# --- P2/P3 (docs/file-recognition-plan.md): honest notes + history-aware query
+
+
+def test_office_binary_gets_unsupported_note_not_mojibake():
+    doc = extract("sheet.xlsx", b"PK\x03\x04\x00\x00binarygarbage\xff\xfe")
+    assert doc.text == ""
+    assert "unsupported format" in doc.note
+
+
+def test_unknown_binary_sniffed_as_binary_not_text():
+    doc = extract("blob.dat", bytes(range(256)) * 8)
+    assert doc.text == ""
+    assert "binary file" in doc.note
+
+
+def test_followup_with_no_term_overlap_retrieves_via_history():
+    store = DocumentStore()
+    text = (
+        "The maximum widget throughput is 4200 units per hour under load.\n\n"
+        + "Gardening tips: water tomatoes weekly in summer heat.\n\n"
+    ) * 30
+    store.add("spec.txt", text.encode())
+    followup = "and the exact figure?"  # no overlap with the document at all
+    assert store.retrieve(followup, k=5) == []  # BM25 alone: zero recall
+    hits = store.retrieve(
+        followup, k=5, aux_query="what is the widget throughput limit"
+    )
+    assert hits and "4200" in hits[0].text
+
+
+def test_controller_passes_history_as_aux_query():
+    store = DocumentStore()
+    text = (
+        "The maximum widget throughput is 4200 units per hour under load.\n\n"
+        + "Gardening tips: water tomatoes weekly in summer heat.\n\n"
+    ) * 30
+    store.add("spec.txt", text.encode())
+    from noir_agentic_demo.loop.controller import LoopConfig
+    from noir_agentic_demo.model_client.types import Message
+
+    # Force the ranking path (disable full include) so aux history is what
+    # rescues the anaphoric follow-up, not the small-corpus fallback.
+    ctl = LoopController(StubClient(), config=LoopConfig(doc_full_include_chars=0))
+    history = [
+        Message(role="user", content="what is the widget throughput?"),
+        Message(role="assistant", content="It is documented in the spec."),
+    ]
+    chunks = ctl._retrieve_documents("and the exact figure?", store, history)
+    assert chunks and any("4200" in c.text for c in chunks)
+    # ranked hit (positive score), not the lead-chunks fallback
+    assert chunks[0].score > 0

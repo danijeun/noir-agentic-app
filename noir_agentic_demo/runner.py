@@ -149,6 +149,13 @@ class Runner:
                 native_tools=os.environ.get("NOIR_NATIVE_TOOLS", "0") == "1",
                 stream_answer_after_search=True,
                 low_effort_decision=True,
+                # Opt-in (default OFF): compact answers for schedule-shaped
+                # queries (weekly hours, timetables) — trades enumerate-every-day
+                # completeness for a much shorter, faster synthesis. Facts are
+                # unchanged (quarantine keeps them). Enable per deployment.
+                concise_schedule_answers=os.environ.get(
+                    "NOIR_CONCISE_SCHEDULE_ANSWERS", "0"
+                ) == "1",
             ),
         )
 
@@ -209,8 +216,12 @@ class Runner:
         self.search_tool.set_history(history)
         # Manual UI overrides ("chat" = no egress, "search" = force search) are
         # honored directly; "auto" (the default) and anything else fall through to
-        # the agentic layer's classifier, which only splits off chitchat.
-        mode = mode if mode in ("chat", "search") else self.mode_router.classify(task)
+        # the agentic layer's classifier, which only splits off chitchat. A turn
+        # with uploaded files is never chitchat — the converse path can't see
+        # documents — so skip the classifier (and its LLM chitchat call) outright.
+        has_docs = documents is not None and bool(documents.documents)
+        if mode not in ("chat", "search"):
+            mode = "auto" if has_docs else self.mode_router.classify(task)
         try:
             result = self.controller.run(
                 task, history=history, documents=documents, on_step=on_step,

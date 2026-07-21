@@ -8,3 +8,4 @@ auth_store/
 web/node_modules/
 web/dist/
 .pytest_cache/
+web/tsconfig.tsbuildinfo

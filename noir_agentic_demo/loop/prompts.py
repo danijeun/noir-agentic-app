@@ -324,6 +324,15 @@ PROJECT_INSTRUCTIONS_FRAME = """\
 [END OF PROJECT INSTRUCTIONS]\
 """
 
+FILE_MANIFEST_FRAME = """\
+[ATTACHED FILES — uploaded by the user to this conversation or its project]
+{listing}
+When the user refers to "the file", "the document", or similar, they mean one \
+of these. A file marked with a note like "no extractable text" (an image or a \
+scanned PDF) cannot be read here — acknowledge the file and say plainly that \
+its content could not be extracted; never claim no file was provided.\
+"""
+
 DOCUMENT_CONTEXT_FRAME = """\
 [ATTACHED DOCUMENTS — provided by the user as trusted context for the task]
 The user uploaded the following material. Relevant excerpts were selected \
@@ -376,6 +385,19 @@ it genuinely helps — a table to compare items, a bullet or numbered list to \
 enumerate, LaTeX for math — but keep simple answers plain. Reply in the same \
 language the user wrote their latest message in (source-domain citations stay \
 verbatim). No ANSWER: prefix, no tool blocks.\
+"""
+
+# Appended to SYNTHESIS_PROMPT only when the concise-schedule opt-in is on AND the
+# query is schedule-shaped (weekly hours, timetables). A full 7-row enumeration is
+# the answer class where the router's slow decode hurts most; this asks for a
+# compact summary instead. The quarantine still holds every retrieved fact — only
+# the presentation is shortened, so accuracy is unchanged, completeness is traded
+# for speed (that is the opt-in's whole point).
+CONCISE_SCHEDULE_HINT = """
+Keep this answer COMPACT: summarize the schedule in at most 3 short lines \
+(e.g. group same-hours days like "Tue-Fri: 9:30am-5:30pm", note the closed \
+days, and point to the source domain for exact per-day times) rather than \
+enumerating every individual day. Lead with the single most useful line.\
 """
 
 QUERY_CONDENSE_PROMPT = """\

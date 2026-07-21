@@ -211,6 +211,62 @@ def test_synthesis_pass_polishes_short_tool_answer():
     assert stub.requests[-1].low_effort is True
 
 
+def _run_schedule_synth(task: str, *, concise: bool):
+    """Drive one search episode to the streaming synthesis and return the
+    CompletionRequest that produced the final answer (the last stub request)."""
+    from noir_agentic_demo.loop.controller import LoopConfig
+
+    def fake_tool(tc, task):
+        return "[QUARANTINED SEARCH SUMMARY] Tue-Fri 9:30-5:30; Sat 11-3 [END]"
+
+    stub = StubClient(script=[TOOL_BLOCK, "the hours are ..."])
+    LoopController(
+        stub,
+        tools={"web_search": fake_tool},
+        config=LoopConfig(
+            stream_answer_after_search=True, concise_schedule_answers=concise
+        ),
+    ).run(task)
+    return stub.requests[-1]
+
+
+def test_concise_schedule_opt_in_caps_synthesis_for_schedule_query():
+    from noir_agentic_demo.loop.controller import LoopConfig
+    from noir_agentic_demo.loop.prompts import CONCISE_SCHEDULE_HINT
+
+    cap = LoopConfig().schedule_answer_max_tokens
+    req = _run_schedule_synth(
+        "what are the opening hours of the Newark Public Library?", concise=True
+    )
+    # schedule-shaped query + opt-in ON → compact hint appended, lower token cap
+    assert CONCISE_SCHEDULE_HINT.strip() in req.messages[-1].content
+    assert req.max_tokens == cap
+
+
+def test_concise_schedule_off_by_default_leaves_synthesis_full():
+    from noir_agentic_demo.loop.controller import LoopConfig
+    from noir_agentic_demo.loop.prompts import CONCISE_SCHEDULE_HINT
+
+    full = LoopConfig().synthesis_max_tokens
+    # same schedule query, opt-in OFF → full-length synthesis, no hint
+    req = _run_schedule_synth(
+        "what are the opening hours of the Newark Public Library?", concise=False
+    )
+    assert CONCISE_SCHEDULE_HINT.strip() not in req.messages[-1].content
+    assert req.max_tokens == full
+
+
+def test_concise_schedule_opt_in_ignores_non_schedule_query():
+    from noir_agentic_demo.loop.controller import LoopConfig
+    from noir_agentic_demo.loop.prompts import CONCISE_SCHEDULE_HINT
+
+    full = LoopConfig().synthesis_max_tokens
+    # opt-in ON but a NON-schedule query → untouched (full synthesis, no hint)
+    req = _run_schedule_synth("what is the current price of bitcoin?", concise=True)
+    assert CONCISE_SCHEDULE_HINT.strip() not in req.messages[-1].content
+    assert req.max_tokens == full
+
+
 def test_synthesis_off_by_default():
     def fake_tool(tc, task):
         return "[summary] data"

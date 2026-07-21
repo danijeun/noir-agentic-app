@@ -261,34 +261,39 @@ class SearchTool:
                 enable_thinking=False,
             )
         )
-        # Gate each candidate SERIALLY first: the sensitivity/minimize calls are
-        # cache- and audit-order sensitive (and cheap), so they stay sequential
-        # and deterministic. Collect the approved, minimized queries.
-        approved: list[str] = []
+        candidates: list[str] = []
         for line in resp.content.strip().splitlines()[:EXPANSION_QUERIES]:
             q = line.strip().strip('"-• ')
-            if not q or q.lower() == query.lower():
-                continue
-            gate = self.gates.sensitivity.check(q)
-            if gate.allowed:
-                approved.append(gate.minimal_query or q)
-        if not approved:
+            if q and q.lower() != query.lower():
+                candidates.append(q)
+        if not candidates:
             return []
 
-        # Fetch the approved queries CONCURRENTLY — the Brave I/O (10s timeout
-        # each) is the latency we are cutting; serial fetching stacked it. Order
-        # is preserved (ex.map); a failing query yields [] so it never sinks the
-        # search. Egress is unchanged: every query already cleared the gate above,
-        # and the socket-level allowlist covers worker threads (process-wide).
-        def _fetch_one(q: str) -> list[SearchResult]:
+        # Gate AND fetch each candidate in ONE concurrent worker (was: gate all
+        # serially, THEN fetch in parallel). The two serial gate-minimize
+        # round-trips (~0.8s each on the live router) were pure stacked latency on
+        # the recall-recovery path. Parallelizing is safe: candidates are distinct
+        # queries (distinct cache keys — no same-key contention), and
+        # `sensitivity.check` appends NOTHING to the audit log, so there is no
+        # order/audit dependency to preserve. Privacy is unchanged: every worker
+        # runs the SAME gate (hard local sensitivity scan + minimize) BEFORE its
+        # query may touch Brave, and the socket-level egress allowlist covers
+        # worker threads process-wide. Order is preserved (pool.map); a denied
+        # gate or a failing fetch yields [] so it never sinks the search.
+        def _gate_and_fetch(q: str) -> list[SearchResult]:
+            gate = self.gates.sensitivity.check(q)
+            if not gate.allowed:
+                return []
             try:
-                return self._fetch(q, EXPANSION_RESULT_COUNT, news=news)
+                return self._fetch(
+                    gate.minimal_query or q, EXPANSION_RESULT_COUNT, news=news
+                )
             except Exception:
                 return []
 
         extra: list[SearchResult] = []
-        with ThreadPoolExecutor(max_workers=len(approved)) as pool:
-            for res in pool.map(_fetch_one, approved):
+        with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+            for res in pool.map(_gate_and_fetch, candidates):
                 extra += res
         return extra
 

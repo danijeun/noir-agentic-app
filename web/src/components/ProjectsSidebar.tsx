@@ -1,7 +1,20 @@
 import { useCallback, useEffect, useState, type FC } from "react";
-import { ChevronRight, FolderPlus, Folder, Trash2 } from "lucide-react";
+import {
+  ChevronRight,
+  FolderPlus,
+  Folder,
+  MoreHorizontal,
+  Pencil,
+  Trash2,
+} from "lucide-react";
 import * as api from "@/api";
 import type { ConversationMeta, Project } from "@/types";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 // Projects section of the left rail (above the unfiled chat list), ChatGPT-
 // style: each project row expands in place (slide-down) to reveal the chats
@@ -89,6 +102,22 @@ export const ProjectsSidebar: FC<{
     onChatDeleted(convId);
   };
 
+  // Inline rename: which chat is being edited and the draft title.
+  const [editingChat, setEditingChat] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
+
+  const renameChat = async (projectId: string) => {
+    if (!editingChat) return;
+    const { id, title: raw } = editingChat;
+    const title = raw.trim();
+    setEditingChat(null);
+    if (!title) return;
+    await api.patchConversation(id, { title });
+    await loadChats(projectId);
+  };
+
   return (
     <div className="px-2 py-2">
       <div className="mb-1 flex items-center justify-between px-1">
@@ -171,20 +200,68 @@ export const ProjectsSidebar: FC<{
                             : "text-muted-foreground hover:bg-accent/50"
                         }`}
                       >
-                        <button
-                          className="min-w-0 flex-1 truncate px-2 py-1.5 text-left text-sm"
-                          onClick={() => onOpenChat(p.id, c.id)}
-                          title={c.title}
-                        >
-                          {c.title || "New Chat"}
-                        </button>
-                        <button
-                          className="text-muted-foreground hover:text-destructive me-1 shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
-                          title="Delete chat"
-                          onClick={() => void deleteChat(p.id, c.id)}
-                        >
-                          <Trash2 className="size-3.5" />
-                        </button>
+                        {editingChat?.id === c.id ? (
+                          <input
+                            autoFocus
+                            value={editingChat.title}
+                            onChange={(e) =>
+                              setEditingChat({ id: c.id, title: e.target.value })
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void renameChat(p.id);
+                              else if (e.key === "Escape") setEditingChat(null);
+                            }}
+                            onBlur={() => setEditingChat(null)}
+                            className="border-border/60 focus:border-foreground/30 mx-1 my-0.5 min-w-0 flex-1 rounded-md border bg-background px-1.5 py-0.5 text-sm outline-none"
+                            aria-label="Rename chat"
+                          />
+                        ) : (
+                          <>
+                            <button
+                              className="min-w-0 flex-1 truncate px-2 py-1.5 text-left text-sm"
+                              onClick={() => onOpenChat(p.id, c.id)}
+                              title={c.title}
+                            >
+                              {c.title || "New Chat"}
+                            </button>
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
+                                <button
+                                  className="text-muted-foreground hover:text-foreground data-[state=open]:bg-accent me-1 shrink-0 rounded p-0.5 opacity-0 transition-opacity group-hover:opacity-100 data-[state=open]:opacity-100"
+                                  title="More options"
+                                >
+                                  <MoreHorizontal className="size-3.5" />
+                                </button>
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent side="right" align="start">
+                                <DropdownMenuItem
+                                  // Defer so the menu's close-time focus
+                                  // restore doesn't blur the rename input.
+                                  onClick={() =>
+                                    setTimeout(
+                                      () =>
+                                        setEditingChat({
+                                          id: c.id,
+                                          title: c.title,
+                                        }),
+                                      0,
+                                    )
+                                  }
+                                >
+                                  <Pencil className="size-4" />
+                                  Rename
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  className="text-destructive hover:bg-destructive/10 hover:text-destructive focus:bg-destructive/10 focus:text-destructive"
+                                  onClick={() => void deleteChat(p.id, c.id)}
+                                >
+                                  <Trash2 className="size-4" />
+                                  Delete
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          </>
+                        )}
                       </div>
                     ))}
                     {isOpen && (chats[p.id]?.length ?? 0) === 0 && (

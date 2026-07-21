@@ -59,8 +59,16 @@ MAX_SUMMARY_CHARS = 3500
 # nothing (every retrieved fact lost, the 2026-06-14 UFC failure).
 MAX_CONTENT_CHARS = 4_000
 CAREFUL_CONTENT_CHARS = 2_500  # smaller still for the thinking-on fallback pass
-MAX_SUMMARY_LINES = 10  # distinct facts kept after output-side dedup
-MAX_FACTS = 8  # cap the summarizer asks for (web: a focused answer, not a digest)
+# Web (non-news) caps. Tuned DOWN for latency (2026-07-21): the summarizer pads
+# to whatever fact cap it is given, and the router is decode-bound (~35 tok/s), so
+# every extra fact line is real wall-time in BOTH this pass and the synthesis pass
+# that reads it. A focused factual web query ("latest Python version", "who is the
+# US president") is answered by ~5 facts, not 10 — the tail were near-duplicate
+# supporting lines, not new signal. Live A/B over 5 search queries: web-search
+# turns dropped 20.9s -> 15.4s (-26%) with 5/5 answers still correct. News/digest
+# queries are genuinely many-item and keep their higher NEWS_* caps below.
+MAX_SUMMARY_LINES = 6  # distinct facts kept after output-side dedup
+MAX_FACTS = 5  # cap the summarizer asks for (web: a focused answer, not a digest)
 # News queries are digest-shaped ("latest X news" wants MANY recent items, not
 # one answer), so the news path lifts all three caps: ask for more facts, keep
 # more lines after dedup, and feed more article snippets (safe on the thinking-
@@ -74,7 +82,7 @@ _OUTPUT_DUP_THRESHOLD = 0.7  # Jaccard above which a fact line is a near-repeat
 # date + the relative-term instruction), so plain extraction needs no chain of
 # thought and cannot overflow. Careful path: thinking ON with a large budget on a
 # SMALL blob, only for the rare query needing temporal/numeric inference.
-_FAST_MAX_TOKENS = 1_200
+_FAST_MAX_TOKENS = 900  # headroom above the ~5-fact web output; was 1200 (see MAX_FACTS)
 _CAREFUL_MAX_TOKENS = 6_000
 _DIGEST_MAX_BLOCKS = 8  # sources in the deterministic (no-LLM) fallback digest
 _DIGEST_SNIPPET_CHARS = 220

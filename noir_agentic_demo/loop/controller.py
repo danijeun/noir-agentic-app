@@ -3,6 +3,7 @@ mode router → build context → ModelClient → [policy] → parse → gate
 (answer / tool / continue), bounded by L and max_tokens."""
 from __future__ import annotations
 
+import re
 import time
 from datetime import date
 from typing import Callable
@@ -22,9 +23,11 @@ from pydantic import ValidationError
 
 from noir_agentic_demo.loop.prompts import (
     CHAT_SYSTEM_PROMPT,
+    CONCISE_SCHEDULE_HINT,
     CONVERSE_SYSTEM_PROMPT,
     DOCUMENT_CONTEXT_FRAME,
     DUPLICATE_QUERY_OBSERVATION,
+    FILE_MANIFEST_FRAME,
     PROJECT_INSTRUCTIONS_FRAME,
     REPARSE_PROMPT,
     SYNTHESIS_PROMPT,
@@ -69,6 +72,22 @@ OnReasoning = Callable[[int, str], None]
 # "read" → "answer"), keyed by step. Drives the UI's live status label.
 OnPhase = Callable[[int, str], None]
 
+# Cue for "schedule-shaped" queries whose answer is a long per-day/per-slot
+# enumeration (opening hours, timetables, showtimes). Used only when the
+# concise_schedule_answers opt-in is on, to pick the compact synthesis path.
+# Deliberately narrow: it must catch hours/schedule intent, not any query that
+# merely mentions a day of the week.
+_SCHEDULE_CUES = re.compile(
+    r"\b(opening|open(?:ing)?\s+hours?|business\s+hours?|store\s+hours?|"
+    r"hours?\s+of\s+operation|what\s+time.*\b(open|close)|schedule|timetable|"
+    r"showtimes?|when\s+(?:is|does|are).*\b(open|close)|office\s+hours?)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_schedule_query(task: str) -> bool:
+    return bool(_SCHEDULE_CUES.search(task or ""))
+
 
 class LoopConfig(BaseModel):
     L: int = 4
@@ -93,6 +112,12 @@ class LoopConfig(BaseModel):
     fast_react_steps: bool = True
     max_history_turns: int = 20  # prior user/assistant messages replayed (P3: 12→20)
     doc_chunks_k: int = 10  # attached-document excerpts retrieved per episode
+    # When the whole uploaded corpus fits under this many characters (~6K tokens
+    # against the 128K budget), skip BM25 and include every chunk: ranking a
+    # 2-page file only risks dropping it (a generic query like "summarize this
+    # file" scores every chunk zero). Larger corpora still rank top-k, with a
+    # leading-chunks fallback when ranking finds nothing.
+    doc_full_include_chars: int = 24_000
     synthesis_max_tokens: int = 1536  # terminal/polish synthesis output budget
     # Native tool calling (confirmed on the router 2026-06-29): the tool-capable
     # modes (auto/search) request searches via the native web_search function and
@@ -120,6 +145,18 @@ class LoopConfig(BaseModel):
     # full-thinking to avoid skipping needed searches — so this is A/B-gated and
     # enabled in Runner only. Toggle off to restore full-thinking decisions.
     low_effort_decision: bool = False
+    # Opt-in latency lever for schedule-shaped answers (weekly opening hours,
+    # timetables). Profiled 2026-07-21: such a query is answered by an inherently
+    # long enumeration (all 7 days) that the router decodes at ~30-35 tok/s, and it
+    # is generated TWICE — once by the quarantine summarizer, once by synthesis.
+    # When ON, the SYNTHESIS pass is asked for a compact summary (group same-hours
+    # days, name the closed days, point to the source) and capped at
+    # `schedule_answer_max_tokens`. The quarantine keeps every fact, so accuracy is
+    # unchanged — only the final presentation is shortened, trading completeness
+    # for speed. Default OFF (long-form answers stay full); enabled via
+    # NOIR_CONCISE_SCHEDULE_ANSWERS in Runner.
+    concise_schedule_answers: bool = False
+    schedule_answer_max_tokens: int = 400
 
 
 class LoopController:
@@ -151,6 +188,11 @@ class LoopController:
         # in so we don't re-run classify — which, with an LLM-backed mode router,
         # is a full redundant router round-trip per episode.
         mode = mode or self._mode_router.classify(task)
+        # A turn with uploaded files is never chitchat: the converse fast-path
+        # builds its own context and would make the files structurally
+        # unreachable ("mira este archivo" must not skip the documents).
+        if mode == "converse" and documents is not None and documents.documents:
+            mode = "auto"
         if mode == "converse":
             return self._converse(task, history, on_step, on_token, on_reasoning)
         # Project custom instructions (CLAUDE.md §3): trusted, user-provided
@@ -195,10 +237,14 @@ class LoopController:
         for msg in (history or [])[-2 * self._cfg.max_history_turns :]:
             ctx.append(msg.role, msg.content)
         # Local ingest stage (CLAUDE.md §3): retrieve only the relevant chunks of
-        # any uploaded documents and fold them in as trusted prompt context.
-        doc_chunks = self._retrieve_documents(task, documents)
-        if doc_chunks:
-            ctx.append("user", self._format_doc_context(doc_chunks))
+        # any uploaded documents and fold them in as trusted prompt context. The
+        # manifest goes in whenever files exist AT ALL — retrieval can come back
+        # empty (unreadable file, vocabulary mismatch) and the model must still
+        # know the files are there rather than deny them.
+        doc_chunks = self._retrieve_documents(task, documents, history)
+        doc_metas = documents.documents if documents is not None else []
+        if doc_metas:
+            ctx.append("user", self._format_doc_context(doc_metas, doc_chunks))
         ctx.append("user", task, pin=True)
         steps: list[StepRecord] = []
         traces: list[StepTrace] = []
@@ -208,6 +254,12 @@ class LoopController:
         dup_denials = 0  # repeated duplicate queries → force synthesis
         final_step = False  # sticky once forced
         searched = False  # sticky once a web_search has been executed this episode
+        # Opt-in compact-answer path for schedule-shaped queries (weekly hours,
+        # timetables): both post-search synthesis calls below use it. Computed
+        # once from the immutable task so the two call sites stay in sync.
+        concise_schedule = (
+            self._cfg.concise_schedule_answers and _is_schedule_query(task)
+        )
 
         for step in range(1, self._cfg.L + 1):
             if ctx.remaining() < self._cfg.min_reserve_tokens:
@@ -221,7 +273,8 @@ class LoopController:
                 if on_phase is not None:
                     on_phase(step, "answer")
                 synth, synth_usage, synth_thinking = self._synthesize(
-                    ctx, preset, on_token, self._reasoning_sink(on_reasoning, step)
+                    ctx, preset, on_token, self._reasoning_sink(on_reasoning, step),
+                    concise_schedule=concise_schedule,
                 )
                 answer = synth or answer or (
                     "(no answer could be synthesized from the information gathered)"
@@ -335,7 +388,8 @@ class LoopController:
                 if on_phase is not None:
                     on_phase(step, "answer")
                 synth, _, synth_thinking = self._synthesize(
-                    ctx, preset, on_token, self._reasoning_sink(on_reasoning, step)
+                    ctx, preset, on_token, self._reasoning_sink(on_reasoning, step),
+                    concise_schedule=concise_schedule,
                 )
                 answer = synth or answer or (
                     "(no answer could be synthesized from the information gathered)"
@@ -582,24 +636,80 @@ class LoopController:
         trace = StepTrace(step=1, visible=answer)
         return EpisodeResult(answer=answer, steps=[record], traces=[trace])
 
+    # How much recent conversation joins the retrieval query as downweighted
+    # auxiliary terms: the last N user turns, capped so one long turn cannot
+    # drown the current question's vocabulary.
+    _AUX_HISTORY_TURNS = 2
+    _AUX_HISTORY_CHARS = 800
+
     def _retrieve_documents(
-        self, task: str, documents: DocumentStore | None
+        self,
+        task: str,
+        documents: DocumentStore | None,
+        history: list[Message] | None = None,
     ) -> list[DocChunkRef]:
+        """Chunks to fold into the prompt, never silently empty while readable
+        content exists: a small corpus is included whole (ranking it only risks
+        dropping it), a large one is ranked top-k — with recent user turns as
+        downweighted auxiliary terms, so an anaphoric follow-up ("and the exact
+        number?") still finds what its antecedent turn was about — and a
+        zero-recall ranking (generic query — "summarize this file" shares no
+        terms with the file) falls back to each file's leading chunks."""
         if documents is None or len(documents) == 0:
             return []
+        corpus = documents.all_chunks()
+        if sum(len(c.text) for c in corpus) <= self._cfg.doc_full_include_chars:
+            hits = corpus
+        else:
+            recent_user = [m.content for m in (history or []) if m.role == "user"]
+            aux = " ".join(recent_user[-self._AUX_HISTORY_TURNS :])[
+                -self._AUX_HISTORY_CHARS :
+            ]
+            hits = documents.retrieve(task, k=self._cfg.doc_chunks_k, aux_query=aux)
+            if not hits:
+                hits = self._lead_chunks(corpus, self._cfg.doc_chunks_k)
         return [
             DocChunkRef(doc=r.doc, index=r.index, text=r.text, score=r.score)
-            for r in documents.retrieve(task, k=self._cfg.doc_chunks_k)
+            for r in hits
         ]
 
     @staticmethod
-    def _format_doc_context(chunks: list[DocChunkRef]) -> str:
-        excerpts = "\n\n".join(
-            f"--- {c.doc} (excerpt {c.index + 1}) ---\n{c.text}" for c in chunks
+    def _lead_chunks(corpus: list, k: int) -> list:
+        """Round-robin the leading chunks of each document (its opening content
+        is the best generic material) so every file is represented, up to k."""
+        by_doc: dict[str, list] = {}
+        for c in corpus:
+            by_doc.setdefault(c.doc, []).append(c)
+        out: list = []
+        depth = 0
+        while len(out) < k:
+            layer = [cs[depth] for cs in by_doc.values() if depth < len(cs)]
+            if not layer:
+                break
+            out.extend(layer[: k - len(out)])
+            depth += 1
+        return out
+
+    @staticmethod
+    def _format_doc_context(metas: list, chunks: list[DocChunkRef]) -> str:
+        """Manifest of every uploaded file (always), followed by the selected
+        excerpts (when any). `metas` duck-types ExtractedDoc/StoredFileMeta:
+        name + note are what the model needs to acknowledge unreadable files."""
+        listing = "\n".join(
+            f"- {m.name}" + (f" — {m.note}" if getattr(m, "note", "") else "")
+            for m in metas
         )
-        return DOCUMENT_CONTEXT_FRAME.format(
-            first_doc=chunks[0].doc, excerpts=excerpts
-        )
+        parts = [FILE_MANIFEST_FRAME.format(listing=listing)]
+        if chunks:
+            excerpts = "\n\n".join(
+                f"--- {c.doc} (excerpt {c.index + 1}) ---\n{c.text}" for c in chunks
+            )
+            parts.append(
+                DOCUMENT_CONTEXT_FRAME.format(
+                    first_doc=chunks[0].doc, excerpts=excerpts
+                )
+            )
+        return "\n\n".join(parts)
 
     def _synthesize(
         self,
@@ -607,6 +717,8 @@ class LoopController:
         preset,
         on_token: "OnToken | None" = None,
         on_reasoning: "OnToken | None" = None,
+        *,
+        concise_schedule: bool = False,
     ) -> "tuple[str, Usage, str]":
         """One extra router call to produce/polish a tool-grounded answer.
         Returns (visible_answer, usage, reasoning_trace).
@@ -616,12 +728,23 @@ class LoopController:
         is mostly synthesis — a short reasoning pass orders/weighs them into a
         better fallback answer than thinking-OFF gave, at a fraction of full
         cost. Streams its output to the user on the live path (whole output is
-        the answer)."""
-        ctx.append("user", SYNTHESIS_PROMPT)
+        the answer).
+
+        `concise_schedule` (opt-in, set by the caller for schedule-shaped
+        queries): ask for a compact summary and cap the output budget lower, so
+        a long per-day hours enumeration is decoded in a fraction of the time.
+        Facts are unaffected — the quarantine still holds them all; only the
+        presentation is shortened (see LoopConfig.concise_schedule_answers)."""
+        prompt = SYNTHESIS_PROMPT
+        max_tokens = self._cfg.synthesis_max_tokens
+        if concise_schedule:
+            prompt = SYNTHESIS_PROMPT + CONCISE_SCHEDULE_HINT
+            max_tokens = self._cfg.schedule_answer_max_tokens
+        ctx.append("user", prompt)
         resp = self._complete(
             CompletionRequest(
                 messages=ctx.messages(),
-                max_tokens=self._cfg.synthesis_max_tokens,
+                max_tokens=max_tokens,
                 enable_thinking=True,
                 low_effort=True,
                 sampling=preset.sampling,

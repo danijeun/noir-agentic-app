@@ -3,7 +3,7 @@ import type {
   CompleteAttachment,
   PendingAttachment,
 } from "@assistant-ui/react";
-import { uploadFiles } from "./api";
+import { describeError, uploadFiles } from "./api";
 
 // Bridges the composer "+" attachment button to NOIR's host-local file ingest.
 // Files attached here are scoped to the CURRENT CONVERSATION: on send they are
@@ -14,8 +14,16 @@ import { uploadFiles } from "./api";
 // content — that would bypass chunking and bloat the 64K context. The chip is
 // display-only; retrieval is handled server-side. Nothing leaves the host
 // except, as retrieved excerpts, through the router.
+// Kept in sync with the server's extractor (documents/extract.py: _TEXT_EXTS
+// plus the two parsed formats). The composer used to accept a much narrower
+// list than the backend could actually read, so ordinary source/text files
+// (.rst, .c, .cpp, .sh, .xml, .css, .sql, .tsv, .ini, …) were rejected in the
+// browser even though ingest handles them fine.
 const ACCEPT = [
-  ".pdf,.docx,.txt,.md,.csv,.json,.py,.js,.ts,.tsx,.jsx,.java,.go,.rs,.html,.yaml,.yml,.toml,.log",
+  ".pdf,.docx",
+  ".txt,.md,.markdown,.rst,.csv,.tsv,.log",
+  ".py,.js,.ts,.tsx,.jsx,.java,.c,.h,.cpp,.hpp,.go,.rs,.rb,.php,.swift,.kt,.scala,.sh,.bash",
+  ".json,.yaml,.yml,.toml,.ini,.cfg,.xml,.html,.css,.sql",
   "application/pdf",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "text/plain",
@@ -46,9 +54,18 @@ export function createDocumentAttachmentAdapter(
 
     async send(attachment): Promise<CompleteAttachment> {
       const convId = await ensureConversation();
-      const r = await uploadFiles(`/api/conversations/${convId}`, [
-        attachment.file,
-      ]);
+      let r;
+      try {
+        r = await uploadFiles(`/api/conversations/${convId}`, [attachment.file]);
+      } catch (e) {
+        // Surface the real reason (size cap, expired session, …) to the
+        // composer. Previously an `?? []` here reported a FAILED upload as a
+        // complete attachment, so the chip looked fine while the file was
+        // never stored and the model could not see it.
+        throw new Error(
+          describeError(e, `Could not upload "${attachment.file.name}".`),
+        );
+      }
       for (const m of r.added ?? []) onUploaded(m);
       onIngested();
       return {

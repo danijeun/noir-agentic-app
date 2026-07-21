@@ -18,10 +18,71 @@ export function setUnauthorizedHandler(fn: (() => void) | null): void {
   onUnauthorized = fn;
 }
 
-// Wrapper that flags 401s to the session-expiry handler before returning.
+/** A non-2xx response from the bridge, carrying the server's own `detail`.
+ *
+ * The bridge returns two different JSON shapes: the route's payload on success,
+ * and FastAPI's `{"detail": "..."}` on every error. Callers used to `.json()`
+ * both indiscriminately, so an error body silently became a payload with all
+ * fields `undefined` — which then blew up far from the cause (e.g. a 413 upload
+ * turned into "Cannot read properties of undefined (reading 'length')" inside a
+ * render). Failing loudly here keeps the message the server actually sent. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail || `request failed (HTTP ${status})`);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+/** Pull FastAPI's `detail` out of an error body without assuming it is JSON —
+ * a proxy or gateway can return HTML for a 502/504. Never throws. */
+async function errorDetail(res: Response): Promise<string> {
+  let body = "";
+  try {
+    body = await res.text();
+  } catch {
+    return "";
+  }
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed && typeof parsed === "object" && "detail" in parsed) {
+      const d = (parsed as { detail: unknown }).detail;
+      if (typeof d === "string") return d;
+      // Pydantic validation errors arrive as a list of objects.
+      if (Array.isArray(d)) return d.map((e) => String((e as { msg?: unknown })?.msg ?? e)).join("; ");
+    }
+  } catch {
+    // Not JSON (HTML gateway page) — fall through to the generic message.
+  }
+  return "";
+}
+
+/** Turn a caught value into something worth showing a user. Prefers the
+ * server's own `detail`; maps the statuses a user can actually act on. */
+export function describeError(e: unknown, fallback: string): string {
+  if (e instanceof ApiError) {
+    if (e.detail) return e.detail;
+    if (e.status === 401) return "Your session expired — please sign in again.";
+    if (e.status === 413) return "That file is too large.";
+    if (e.status === 429) return "Too many requests — please wait a moment.";
+    if (e.status >= 500) return "The server is temporarily unavailable. Please try again.";
+    return `${fallback} (HTTP ${e.status})`;
+  }
+  // Network failure / offline — fetch rejects with a TypeError.
+  if (e instanceof TypeError) return "Could not reach the server. Check your connection.";
+  return fallback;
+}
+
+// Wrapper that flags 401s to the session-expiry handler, then REJECTS any
+// non-2xx so callers never parse an error body as a success payload.
 async function authedFetch(input: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(input, { credentials: "include", ...init });
   if (res.status === 401) onUnauthorized?.();
+  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
   return res;
 }
 
@@ -174,10 +235,34 @@ export async function listFiles(base: string): Promise<FilesPayload> {
   return (await authedFetch(`${base}/files`)).json();
 }
 
+// Mirrors the server's hard caps (api/server.py: MAX_UPLOAD_BYTES /
+// MAX_UPLOAD_FILES). Checked client-side too so an oversized file fails
+// instantly with a legible message instead of after a long upload that the
+// bridge then rejects with a 413.
+export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const MAX_UPLOAD_FILES = 10;
+
+const mb = (n: number) => `${Math.round(n / (1024 * 1024))} MB`;
+
+/** Reject a batch that the server would 413 anyway. Returns the offending
+ * message, or null when the batch is acceptable. */
+export function checkUploadLimits(files: File[]): string | null {
+  if (files.length > MAX_UPLOAD_FILES) {
+    return `Too many files at once (max ${MAX_UPLOAD_FILES}). Please upload them in smaller batches.`;
+  }
+  const tooBig = files.find((f) => f.size > MAX_UPLOAD_BYTES);
+  if (tooBig) {
+    return `"${tooBig.name}" is ${mb(tooBig.size)} — the limit is ${mb(MAX_UPLOAD_BYTES)}.`;
+  }
+  return null;
+}
+
 export async function uploadFiles(
   base: string,
   files: File[],
 ): Promise<FilesPayload> {
+  const problem = checkUploadLimits(files);
+  if (problem) throw new ApiError(413, problem);
   const form = new FormData();
   for (const f of files) form.append("files", f);
   return (await authedFetch(`${base}/files`, { method: "POST", body: form })).json();

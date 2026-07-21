@@ -29,13 +29,26 @@ class DocumentStore:
             self._chunks.extend(chunk_document(doc.name, doc.text))
         return doc
 
-    def retrieve(self, query: str, k: int = 6) -> list[RetrievedChunk]:
+    def retrieve(
+        self, query: str, k: int = 6, aux_query: str = ""
+    ) -> list[RetrievedChunk]:
         """Top-k chunks most relevant to the query, across all documents, by
         BM25 with light query expansion. Zero-score chunks are dropped so an
-        unrelated upload contributes nothing to the prompt."""
+        unrelated upload contributes nothing to the prompt. `aux_query` folds
+        recent-conversation terms in at reduced weight (see rank.py)."""
         return [
             RetrievedChunk(doc=c.doc, index=c.index, text=c.text, score=score)
-            for score, c in bm25_rank(self._chunks, query, k)
+            for score, c in bm25_rank(self._chunks, query, k, aux_query=aux_query)
+        ]
+
+    def all_chunks(self) -> list[RetrievedChunk]:
+        """Every chunk in document order, unscored. Backs the controller's
+        small-corpus full include and its empty-retrieval fallback — a generic
+        query ("summarize this file") shares no terms with the document, so
+        BM25 alone would silently return nothing."""
+        return [
+            RetrievedChunk(doc=c.doc, index=c.index, text=c.text, score=0.0)
+            for c in self._chunks
         ]
 
     @property
