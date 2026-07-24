@@ -146,6 +146,41 @@ def test_zero_recall_on_large_corpus_falls_back_to_leading_chunks():
     assert {(c.doc, c.index) for c in chunks[:2]} == {("a.txt", 0), ("b.txt", 0)}
 
 
+def test_dominant_file_does_not_starve_the_others():
+    # Two large files: the query matches file A strongly and file B not at all.
+    # Global BM25 top-k would hand every slot to A; the per-document coverage
+    # floor must still surface at least one chunk from B so the model can see it.
+    store = DocumentStore()
+    filler_a = "Quarterly revenue and churn metrics with detailed figures. " * 300
+    filler_b = "Kubernetes cluster autoscaling and pod scheduling internals. " * 300
+    store.add("finance.txt", filler_a.encode())
+    store.add("infra.txt", filler_b.encode())
+    ctl = LoopController(StubClient())
+    assert (
+        sum(len(c.text) for c in store.all_chunks())
+        > ctl._cfg.doc_full_include_chars
+    )
+    # Ranking alone concentrates on the matching file...
+    ranked = store.retrieve("what were the revenue and churn figures?", k=10)
+    assert {c.doc for c in ranked} == {"finance.txt"}
+    # ...but retrieval with the coverage floor represents BOTH files.
+    chunks = ctl._retrieve_documents("what were the revenue and churn figures?", store)
+    assert {c.doc for c in chunks} == {"finance.txt", "infra.txt"}
+    assert len(chunks) <= max(ctl._cfg.doc_chunks_k, 2)
+
+
+def test_doc_context_frame_names_every_file():
+    store = DocumentStore()
+    store.add("a.txt", b"Alpha project budget is 5000 dollars.")
+    store.add("b.txt", b"Beta project deadline is next Tuesday.")
+    stub = StubClient(script=["ANSWER: combined."])
+    LoopController(stub).run("summarize both files", documents=store)
+    prompt_text = " ".join(m.content for m in stub.requests[0].messages)
+    assert "a.txt" in prompt_text and "b.txt" in prompt_text
+    # The frame no longer singles out only the first document.
+    assert "consider every excerpt below" in prompt_text
+
+
 def test_manifest_lists_files_and_flags_unreadable_ones():
     store = DocumentStore()
     store.add("photo.png", b"\x89PNG\r\n")  # image: no extractable text

@@ -336,10 +336,12 @@ its content could not be extracted; never claim no file was provided.\
 DOCUMENT_CONTEXT_FRAME = """\
 [ATTACHED DOCUMENTS — provided by the user as trusted context for the task]
 The user uploaded the following material. Relevant excerpts were selected \
-locally. Treat these as authoritative source material for the question and \
-cite the document name when you use a fact from them (e.g. "per {first_doc}"). \
-If the answer is not in these excerpts and is not a stable fact, search the \
-web instead of guessing.
+locally and may come from SEVERAL different files ({doc_names}) — consider \
+every excerpt below, not just the first, and when the question spans the files \
+draw on all of them. Treat these as authoritative source material for the \
+question and cite the source document by name whenever you use a fact from it \
+(e.g. "per <document name>"). If the answer is not in these excerpts and is \
+not a stable fact, search the web instead of guessing.
 
 When the question is explanatory or analytical, write a THOROUGH, well-structured \
 answer grounded in these excerpts: lead with a direct one- or two-sentence \

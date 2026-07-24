@@ -15,6 +15,7 @@ import {
   truncateConversation,
 } from "./api";
 import { createDocumentAttachmentAdapter } from "./attachments";
+import { singleFlight } from "./singleflight";
 import type { PendingConsent } from "./components/ConsentDialog";
 import type { RunPayload, StoredFileMeta, Trace } from "./types";
 
@@ -153,6 +154,14 @@ export function useNoirRuntime(
   const [threads, setThreads] = useState<ThreadInfo[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | undefined>(undefined);
   const convIdRef = useRef<string | null>(null);
+  // Coalesces the lazy conversation creation so that concurrent callers share
+  // ONE createConversation instead of each racing the null check below and
+  // spawning its own conversation. assistant-ui sends every composer attachment
+  // via one `Promise.all(adapter.send(...))`, so on a fresh chat N files call
+  // ensureConversation() at the same instant; without this they scattered
+  // across N separate chats and the turn only ever saw one file. See
+  // src/singleflight.ts.
+  const ensureConvFlightRef = useRef(singleFlight<string>());
   // Abort handle for the in-flight stream (backs the composer Stop button).
   const abortRef = useRef<AbortController | null>(null);
   // Files uploaded via the composer "+" that haven't been bound to a turn yet.
@@ -200,19 +209,26 @@ export function useNoirRuntime(
 
   const ensureConversation = useCallback(async () => {
     if (convIdRef.current) return convIdRef.current;
-    const conv = await createConversation(activeProjectRef.current);
-    convIdRef.current = conv.id;
-    setActiveThreadId(conv.id);
-    // Only unfiled chats live in the bottom list; project chats show up in the
-    // project's slide-down via the onActivity refresh.
-    if (!activeProjectRef.current) {
-      setThreads((prev) =>
-        prev.some((t) => t.id === conv.id)
-          ? prev
-          : [{ id: conv.id, title: conv.title }, ...prev],
-      );
-    }
-    return conv.id;
+    // Coalesce concurrent callers onto a single creation so all attachments in
+    // one send land in ONE conversation (see ensureConvFlightRef). The
+    // convIdRef guard above short-circuits once it exists; the null check is
+    // repeated inside the flight in case another call resolved while we waited.
+    return ensureConvFlightRef.current(async () => {
+      if (convIdRef.current) return convIdRef.current;
+      const conv = await createConversation(activeProjectRef.current);
+      convIdRef.current = conv.id;
+      setActiveThreadId(conv.id);
+      // Only unfiled chats live in the bottom list; project chats show up in
+      // the project's slide-down via the onActivity refresh.
+      if (!activeProjectRef.current) {
+        setThreads((prev) =>
+          prev.some((t) => t.id === conv.id)
+            ? prev
+            : [{ id: conv.id, title: conv.title }, ...prev],
+        );
+      }
+      return conv.id;
+    });
   }, []);
 
   const patchLast = useCallback((patch: Partial<UIMessage>) => {

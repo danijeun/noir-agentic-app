@@ -668,10 +668,51 @@ class LoopController:
             hits = documents.retrieve(task, k=self._cfg.doc_chunks_k, aux_query=aux)
             if not hits:
                 hits = self._lead_chunks(corpus, self._cfg.doc_chunks_k)
+            else:
+                hits = self._ensure_doc_coverage(
+                    hits, corpus, self._cfg.doc_chunks_k
+                )
         return [
             DocChunkRef(doc=r.doc, index=r.index, text=r.text, score=r.score)
             for r in hits
         ]
+
+    @staticmethod
+    def _ensure_doc_coverage(hits: list, corpus: list, k: int) -> list:
+        """Guarantee every uploaded file is represented in the retrieved set.
+
+        Global BM25 top-k has no per-document floor: when one file matches the
+        query strongly it can win ALL k slots and starve the others, so the
+        model receives excerpts from a single file and looks like it "only
+        checked the first one". This reserves one chunk per file — its
+        best-scoring hit if it has one, else its lead chunk — then fills the
+        remaining budget with the next-strongest ranked hits. The cap grows to
+        the number of files when they outnumber k so none is dropped (upload
+        counts are small and bounded, so this stays well within the context
+        budget); otherwise it stays at k, trading the weakest over-represented
+        hits for coverage. Order stays score-first so the strongest evidence
+        still leads."""
+        best_hit: dict[str, object] = {}
+        for h in hits:
+            cur = best_hit.get(h.doc)
+            if cur is None or h.score > cur.score:
+                best_hit[h.doc] = h
+        # Files in upload order, with each file's leading chunk as a fallback.
+        lead_by_doc: dict[str, object] = {}
+        doc_order: list[str] = []
+        for c in corpus:
+            if c.doc not in lead_by_doc:
+                lead_by_doc[c.doc] = c
+                doc_order.append(c.doc)
+        floor = [best_hit.get(d) or lead_by_doc[d] for d in doc_order]
+        floor_keys = {(f.doc, f.index) for f in floor}
+        extras = sorted(
+            (h for h in hits if (h.doc, h.index) not in floor_keys),
+            key=lambda h: h.score,
+            reverse=True,
+        )
+        limit = max(k, len(doc_order))
+        return (floor + extras)[:limit]
 
     @staticmethod
     def _lead_chunks(corpus: list, k: int) -> list:
@@ -704,9 +745,12 @@ class LoopController:
             excerpts = "\n\n".join(
                 f"--- {c.doc} (excerpt {c.index + 1}) ---\n{c.text}" for c in chunks
             )
+            # Every distinct file the excerpts draw from (upload order preserved)
+            # so the frame names them all rather than biasing toward the first.
+            doc_names = ", ".join(dict.fromkeys(c.doc for c in chunks))
             parts.append(
                 DOCUMENT_CONTEXT_FRAME.format(
-                    first_doc=chunks[0].doc, excerpts=excerpts
+                    doc_names=doc_names, excerpts=excerpts
                 )
             )
         return "\n\n".join(parts)
