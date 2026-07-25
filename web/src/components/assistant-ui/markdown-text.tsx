@@ -22,12 +22,16 @@ import { cn } from "@/lib/utils";
 // `@/lib/markdown-math` (a pure module, unit-tested in web/tests/) and runs in
 // `preprocess`, on the raw string BEFORE markdown parsing.
 import { normalizeMathDelimiters } from "@/lib/markdown-math";
+import { remarkBrToBreak } from "@/lib/remark-br";
 
 const MarkdownTextImpl = () => {
   return (
     <MarkdownTextPrimitive
       preprocess={normalizeMathDelimiters}
-      remarkPlugins={[remarkGfm, remarkMath]}
+      // remarkBrToBreak runs last so GFM table cells are already parsed; it
+      // turns the model's literal `<br>` tags into real line breaks (incl. in
+      // table cells) without opening a raw-HTML surface. See lib/remark-br.ts.
+      remarkPlugins={[remarkGfm, remarkMath, remarkBrToBreak]}
       // throwOnError:false is essential while streaming — partial `$$` blocks
       // arrive mid-stream and would otherwise crash the render; KaTeX shows the
       // incomplete fragment until the closing delimiter lands. strict:false
@@ -199,19 +203,33 @@ const defaultComponents = memoizeMarkdownComponents({
       {...props}
     />
   ),
+  // Wide tables scroll horizontally inside their own container (the "slider")
+  // instead of blowing out the chat column. The .aui-md-table-wrap class adds a
+  // pure-CSS scroll-shadow (see index.css) that fades in on whichever edge has
+  // more content, so it's discoverable that the table scrolls. `w-full` keeps
+  // small tables filling the bubble; when the columns' combined minimum exceeds
+  // the column width the table overflows and the wrapper scrolls (see the cell
+  // `break-words` note below for why that minimum is preserved).
   table: ({ className, ...props }) => (
-    <table
-      className={cn(
-        "aui-md-table my-3 w-full border-separate border-spacing-0 overflow-y-auto",
-        className,
-      )}
-      {...props}
-    />
+    <div className="aui-md-table-wrap my-3 max-w-full overflow-x-auto">
+      <table
+        className={cn(
+          "aui-md-table w-full border-separate border-spacing-0",
+          className,
+        )}
+        {...props}
+      />
+    </div>
   ),
+  // max-w-[40ch] caps any single column so a long-prose cell can't dominate, and
+  // `break-words` (overflow-wrap:break-word) breaks only genuinely long tokens
+  // (URLs, hashes). Do NOT use overflow-wrap:anywhere here — it collapses each
+  // column's min-content to ~1 char, letting the table always shrink to fit so
+  // it never triggers the horizontal scroll. break-words preserves min-content.
   th: ({ className, ...props }) => (
     <th
       className={cn(
-        "aui-md-th bg-muted px-3 py-1.5 text-start font-medium first:rounded-ss-lg last:rounded-se-lg [[align=center]]:text-center [[align=right]]:text-right",
+        "aui-md-th bg-muted max-w-[40ch] px-3 py-1.5 text-start font-medium break-words first:rounded-ss-lg last:rounded-se-lg [[align=center]]:text-center [[align=right]]:text-right",
         className,
       )}
       {...props}
@@ -220,7 +238,7 @@ const defaultComponents = memoizeMarkdownComponents({
   td: ({ className, ...props }) => (
     <td
       className={cn(
-        "aui-md-td border-muted-foreground/20 border-s border-b px-3 py-1.5 text-start last:border-e [[align=center]]:text-center [[align=right]]:text-right",
+        "aui-md-td border-muted-foreground/20 max-w-[40ch] border-s border-b px-3 py-1.5 text-start break-words last:border-e [[align=center]]:text-center [[align=right]]:text-right",
         className,
       )}
       {...props}

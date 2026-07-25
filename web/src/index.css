@@ -144,3 +144,48 @@
   overflow-y: hidden;
   padding-block: 0.25rem;
 }
+
+/* Wide markdown tables: horizontal scroll container with a pure-CSS
+   scroll-shadow (Lea Verou technique). Two "cover" gradients painted in the
+   page background scroll WITH the content (background-attachment: local) and so
+   sit over the shadow only when that edge is flush; two faint shadow gradients
+   are fixed to the box (scroll) and show whenever there's more table to reveal
+   in that direction. Uses --background so it works in light and dark themes. */
+.aui-md-table-wrap {
+  background:
+    linear-gradient(to right, var(--background) 30%, transparent) 0 0 / 2.5rem 100% no-repeat,
+    linear-gradient(to left, var(--background) 30%, transparent) 100% 0 / 2.5rem 100% no-repeat,
+    radial-gradient(farthest-side at 0 50%, rgba(0, 0, 0, 0.12), transparent) 0 0 / 0.75rem 100% no-repeat,
+    radial-gradient(farthest-side at 100% 50%, rgba(0, 0, 0, 0.12), transparent) 100% 0 / 0.75rem 100% no-repeat;
+  background-attachment: local, local, scroll, scroll;
+}
+:root[data-theme="dark"] .aui-md-table-wrap,
+.aui-md-table-wrap {
+  scrollbar-width: thin;
+}
+@media (prefers-color-scheme: dark) {
+  .aui-md-table-wrap {
+    background:
+      linear-gradient(to right, var(--background) 30%, transparent) 0 0 / 2.5rem 100% no-repeat,
+      linear-gradient(to left, var(--background) 30%, transparent) 100% 0 / 2.5rem 100% no-repeat,
+      radial-gradient(farthest-side at 0 50%, rgba(255, 255, 255, 0.14), transparent) 0 0 / 0.75rem 100% no-repeat,
+      radial-gradient(farthest-side at 100% 50%, rgba(255, 255, 255, 0.14), transparent) 100% 0 / 0.75rem 100% no-repeat;
+    background-attachment: local, local, scroll, scroll;
+  }
+}
+:root[data-theme="dark"] .aui-md-table-wrap {
+  background:
+    linear-gradient(to right, var(--background) 30%, transparent) 0 0 / 2.5rem 100% no-repeat,
+    linear-gradient(to left, var(--background) 30%, transparent) 100% 0 / 2.5rem 100% no-repeat,
+    radial-gradient(farthest-side at 0 50%, rgba(255, 255, 255, 0.14), transparent) 0 0 / 0.75rem 100% no-repeat,
+    radial-gradient(farthest-side at 100% 50%, rgba(255, 255, 255, 0.14), transparent) 100% 0 / 0.75rem 100% no-repeat;
+  background-attachment: local, local, scroll, scroll;
+}
+:root[data-theme="light"] .aui-md-table-wrap {
+  background:
+    linear-gradient(to right, var(--background) 30%, transparent) 0 0 / 2.5rem 100% no-repeat,
+    linear-gradient(to left, var(--background) 30%, transparent) 100% 0 / 2.5rem 100% no-repeat,
+    radial-gradient(farthest-side at 0 50%, rgba(0, 0, 0, 0.12), transparent) 0 0 / 0.75rem 100% no-repeat,
+    radial-gradient(farthest-side at 100% 50%, rgba(0, 0, 0, 0.12), transparent) 100% 0 / 0.75rem 100% no-repeat;
+  background-attachment: local, local, scroll, scroll;
+}
