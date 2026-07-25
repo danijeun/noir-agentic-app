@@ -40,10 +40,23 @@ same point. \
 Only add a final line starting "MISSING:" when NO fact above even partially \
 answers the question — naming exactly what is still absent. Do NOT emit \
 MISSING just to ask for a "more definitive" or "confirmed" version of a fact \
-you already reported: if a plausible answer is present, end after the facts.
+you already reported: if a plausible answer is present, end after the facts.{extra}
 
 Content:
 {content}"""
+
+# Appended to the summarizer prompt when the reader is building a table/list
+# (search_tool detects the intent). Without it the summarizer collapses rich
+# per-row data ("GPT-4: 1.76T params, 128K ctx, $30/1M, cutoff Apr-2023") into a
+# few generic sentences, and synthesis then can't build the table and says the
+# data "could not be found". This tells it to keep each entity's fields together.
+_TABULAR_INSTRUCTION = (
+    " The reader is assembling a TABLE or LIST. Extract ONE line per distinct "
+    "item/entity (each model, state, product, tool, row) and keep ALL of that "
+    "item's attributes together on its line — name, numbers, dates, categories, "
+    "prices, pros/cons. List as many distinct items as the content supports; do "
+    "not stop at a handful. Never merge two different items onto one line."
+)
 
 _ACTION_SHAPED = [
     re.compile(r"```.*?```", re.DOTALL),          # fenced blocks
@@ -76,6 +89,15 @@ MAX_FACTS = 5  # cap the summarizer asks for (web: a focused answer, not a diges
 NEWS_MAX_FACTS = 12
 NEWS_SUMMARY_LINES = 14
 NEWS_CONTENT_CHARS = 6_500
+# Tabular/list queries ("make a table of the 50 states", "compare 8 LLMs") are
+# many-ROW, not one-answer: the default 5-fact cap starves synthesis of the rows
+# it needs. Lift the caps (like news does) so more per-entity lines survive, feed
+# a bigger blob so more rows are available, and — since 20+ lines exceed the
+# 900-token fast cap — give the fast extraction pass more room to finish.
+TABULAR_MAX_FACTS = 20
+TABULAR_SUMMARY_LINES = 24
+TABULAR_CONTENT_CHARS = 7_000
+TABULAR_FAST_MAX_TOKENS = 1_900
 _OUTPUT_DUP_THRESHOLD = 0.7  # Jaccard above which a fact line is a near-repeat
 
 # Fast path: thinking OFF — the question is pre-resolved (search_tool injects the
@@ -164,12 +186,28 @@ class Quarantine:
         return self._tl.contents
 
     def summarize(
-        self, results: list[SearchResult], question: str, *, news: bool = False
+        self, results: list[SearchResult], question: str, *,
+        news: bool = False, tabular: bool = False,
     ) -> str:
-        # News queries are digest-shaped: more items, more lines, more content.
-        max_facts = NEWS_MAX_FACTS if news else MAX_FACTS
-        max_lines = NEWS_SUMMARY_LINES if news else MAX_SUMMARY_LINES
-        content_cap = NEWS_CONTENT_CHARS if news else MAX_CONTENT_CHARS
+        # Both news and tabular are digest-shaped (many items, not one answer), so
+        # both lift the caps; news also feeds off a dated endpoint upstream. When
+        # both fire, take the larger caps so neither is starved.
+        max_facts = max(
+            NEWS_MAX_FACTS if news else MAX_FACTS,
+            TABULAR_MAX_FACTS if tabular else MAX_FACTS,
+        )
+        max_lines = max(
+            NEWS_SUMMARY_LINES if news else MAX_SUMMARY_LINES,
+            TABULAR_SUMMARY_LINES if tabular else MAX_SUMMARY_LINES,
+        )
+        content_cap = max(
+            NEWS_CONTENT_CHARS if news else MAX_CONTENT_CHARS,
+            TABULAR_CONTENT_CHARS if tabular else MAX_CONTENT_CHARS,
+        )
+        # A tabular summary can be 20+ lines — the 900-token fast cap would cut it
+        # off mid-table, so give the fast pass more room only in that case.
+        fast_max_tokens = TABULAR_FAST_MAX_TOKENS if tabular else _FAST_MAX_TOKENS
+        extra = _TABULAR_INSTRUCTION if tabular else ""
         blocks = self._rank_blocks(results, question)
         content = "\n\n".join(b.text for b in blocks)[:content_cap]
         self.contents.append(content)
@@ -178,8 +216,8 @@ class Quarantine:
         # loop is NEVER handed an empty summary while we hold the facts (which is
         # exactly what produced the wrong "no date" answer and the re-search spin).
         summary = self._summarize_once(
-            question, content, thinking=False, max_tokens=_FAST_MAX_TOKENS,
-            max_facts=max_facts,
+            question, content, thinking=False, max_tokens=fast_max_tokens,
+            max_facts=max_facts, extra=extra,
         )
         if not _usable(summary):
             # Careful fallback: thinking ON but LOW-EFFORT (confirmed on Super,
@@ -190,7 +228,7 @@ class Quarantine:
             summary = self._summarize_once(
                 question, content[:CAREFUL_CONTENT_CHARS],
                 thinking=True, max_tokens=_CAREFUL_MAX_TOKENS, max_facts=max_facts,
-                low_effort=True,
+                low_effort=True, extra=extra,
             )
         if not _usable(summary):
             summary = self._snippet_digest(blocks, max_blocks=max_lines)
@@ -244,13 +282,13 @@ class Quarantine:
 
     def _summarize_once(
         self, question: str, content: str, *, thinking: bool, max_tokens: int,
-        max_facts: int = MAX_FACTS, low_effort: bool = False,
+        max_facts: int = MAX_FACTS, low_effort: bool = False, extra: str = "",
     ) -> str | None:
         resp = self._client.complete(
             CompletionRequest(
                 messages=[Message(role="user", content=_SUMMARIZE_PROMPT.format(
                     date=date.today().isoformat(), question=question,
-                    content=content, max_facts=max_facts))],
+                    content=content, max_facts=max_facts, extra=extra))],
                 max_tokens=max_tokens,
                 enable_thinking=thinking,
                 low_effort=low_effort,

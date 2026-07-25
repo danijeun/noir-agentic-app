@@ -37,6 +37,14 @@ EXPANSION_QUERIES = 2  # extra queries on the first search of a task
 # news words, NOT "latest"/"today" (which also fit specific-fact queries like
 # "latest iPhone price"). The agent's own `kind` is the primary signal.
 _NEWS_CUES = re.compile(r"\b(news|headlines?|breaking)\b", re.IGNORECASE)
+# Table/list-shaped requests are many-ROW, so the quarantine summarizer must keep
+# per-entity data instead of collapsing to ~5 sentences (which made search-mode
+# table requests answer "could not be found"). Matched on the user's task text.
+_TABULAR_CUES = re.compile(
+    r"\b(table|tabular|columns?|spreadsheet|compare|comparison|"
+    r"rank(?:ed|ing|s)?|list\s+(?:of|all|the)|top\s+\d+|all\s+\d+)\b",
+    re.IGNORECASE,
+)
 NEWS_FRESHNESS = "pw"  # past week — bias news results toward recent articles
 EXPANSION_RESULT_COUNT = 5  # sources fetched per extra query
 EXPANSION_MIN_PRIMARY = 5  # skip expansion when the primary search is already rich
@@ -231,7 +239,9 @@ class SearchTool:
             f"This search was issued for: {tool_call.query} — {tool_call.reason}.)"
         )
         return ToolResult(
-            observation=self._quarantine.summarize(results, question, news=news),
+            observation=self._quarantine.summarize(
+                results, question, news=news, tabular=self._is_tabular(task)
+            ),
             sources=sources,
         )
 
@@ -240,6 +250,12 @@ class SearchTool:
         return getattr(tool_call, "kind", "web") == "news" or bool(
             _NEWS_CUES.search(query)
         )
+
+    @staticmethod
+    def _is_tabular(task: str) -> bool:
+        # Detected on the user's task (their actual ask), not the minimized query
+        # — the query strips exactly the "make a table of…" framing we need here.
+        return bool(_TABULAR_CUES.search(task))
 
     def _fetch(self, query: str, count: int, *, news: bool) -> list[SearchResult]:
         """One channel selector: news endpoint (fresh, dated) or web. Same Brave

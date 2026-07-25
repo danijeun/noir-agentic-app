@@ -171,6 +171,57 @@ def test_news_summarize_raises_fact_cap_and_keeps_more_lines():
     assert len(sanitize(many, NEWS_SUMMARY_LINES).splitlines()) == NEWS_SUMMARY_LINES
 
 
+def test_tabular_summarize_raises_caps_and_adds_row_instruction():
+    from noir_agentic_demo.quarantine.quarantine import (
+        TABULAR_MAX_FACTS, TABULAR_SUMMARY_LINES, MAX_FACTS, sanitize,
+    )
+
+    stub = StubClient(script=["x.com: row one"])
+    Quarantine(stub).summarize(
+        [SearchResult(title="t", url="https://x.com/a", snippet="s")],
+        "make a table of 8 large language models", tabular=True,
+    )
+    prompt = stub.requests[0].messages[0].content
+    # Asks for many more rows than the focused-answer web default...
+    assert f"AT MOST {TABULAR_MAX_FACTS}" in prompt and TABULAR_MAX_FACTS > MAX_FACTS
+    # ...and instructs one line per entity so per-row data survives.
+    assert "ONE line per distinct item/entity" in prompt
+    # ...and keeps more distinct lines through output-side dedup.
+    rows = [f"x.com: model {i}" for i in range(TABULAR_SUMMARY_LINES + 5)]
+    kept = sanitize("\n".join(rows), TABULAR_SUMMARY_LINES).splitlines()
+    assert len(kept) == TABULAR_SUMMARY_LINES
+
+
+def test_web_default_summarize_has_no_row_instruction():
+    # The tabular instruction must NOT leak onto ordinary focused queries.
+    stub = StubClient(script=["x.com: fact"])
+    Quarantine(stub).summarize(
+        [SearchResult(title="t", url="https://x.com/a", snippet="s")],
+        "who is the president of France",
+    )
+    assert "ONE line per distinct item/entity" not in stub.requests[0].messages[0].content
+
+
+def test_is_tabular_detects_table_and_list_intent():
+    yes = [
+        "Make a markdown table comparing 8 large language models",
+        "Give me a table of 5 programming languages",
+        "list all 50 US states with their capitals",
+        "compare AWS, Azure and GCP",
+        "top 10 tallest buildings",
+        "rank the fastest programming languages",
+    ]
+    no = [
+        "who won the game last night",
+        "what is the capital of France",
+        "explain how RSA encryption works",
+    ]
+    for q in yes:
+        assert SearchTool._is_tabular(q), q
+    for q in no:
+        assert not SearchTool._is_tabular(q), q
+
+
 def test_quarantine_feeds_extra_snippets_to_summarizer():
     stub = StubClient(script=["summary"])
     Quarantine(stub).summarize(
