@@ -355,7 +355,33 @@ FILE_MANIFEST_FRAME = """\
 When the user refers to "the file", "the document", or similar, they mean one \
 of these. A file marked with a note like "no extractable text" (an image or a \
 scanned PDF) cannot be read here — acknowledge the file and say plainly that \
-its content could not be extracted; never claim no file was provided.\
+its content could not be extracted; never claim no file was provided.
+These files being present does NOT mean the current question is about them. \
+Most turns in a conversation with an attached file are ordinary questions — \
+answer what was asked and bring a file up only when it is actually relevant.\
+"""
+
+# Neutral frame for BACKGROUND turns: files exist in the conversation but this
+# question is not about them (see LoopController._doc_salience). The excerpts are
+# offered as optional reference, NOT as the subject of the turn — the explicit
+# ignore clause is the counterweight to the historical anti-under-use tuning
+# (docs/document-context-plan.md), which made the agent explain the last attached
+# file in answer to unrelated questions.
+DOCUMENT_CONTEXT_FRAME_BACKGROUND = """\
+[REFERENCE MATERIAL — files present in this conversation, possibly unrelated]
+The user has files attached to this conversation ({doc_names}). Some excerpts \
+are shown below in case they help.
+
+The user's latest question was NOT asked about these files. Use an excerpt ONLY \
+if it directly answers part of what was actually asked. If the excerpts do not \
+bear on the question — which is the normal case here — IGNORE THEM COMPLETELY: \
+do not summarize them, do not explain them, do not mention them, and do not \
+let them steer the topic. Answer the question that was asked, exactly as you \
+would if no file were attached. Cite the document by name only for a fact you \
+genuinely took from it.
+
+{excerpts}
+[END OF REFERENCE MATERIAL]\
 """
 
 DOCUMENT_CONTEXT_FRAME = """\
@@ -367,6 +393,11 @@ draw on all of them. Treat these as authoritative source material for the \
 question and cite the source document by name whenever you use a fact from it \
 (e.g. "per <document name>"). If the answer is not in these excerpts and is \
 not a stable fact, search the web instead of guessing.
+
+Answer the question the user actually asked. These excerpts are source material \
+for that question, never a subject in their own right: if part of the question \
+is not covered by them, do not substitute an explanation or summary of the \
+documents for the answer.
 
 When the question is explanatory or analytical, write a THOROUGH, well-structured \
 answer grounded in these excerpts: lead with a direct one- or two-sentence \

@@ -200,16 +200,32 @@ def test_empty_store_produces_no_manifest():
     assert "ATTACHED FILES" not in prompt_text
 
 
-def test_converse_turn_with_files_routes_to_auto():
+def test_converse_turn_with_files_attached_this_turn_routes_to_auto():
     # A bare pleasantry normally takes the converse fast-path, which cannot see
-    # documents — with files present the controller must fall through to auto.
+    # documents — when the user ATTACHED a file to this very turn the controller
+    # must fall through to auto so the file stays reachable ("mira este archivo").
     store = DocumentStore()
     store.add("notes.txt", b"Meeting notes: ship the beta on Friday.")
     stub = StubClient(script=["ANSWER: your notes say ship Friday."])
-    result = LoopController(stub).run("thanks", documents=store)
+    result = LoopController(stub).run(
+        "thanks", documents=store, attached_files=["notes.txt"]
+    )
     prompt_text = " ".join(m.content for m in stub.requests[0].messages)
     assert "ATTACHED FILES" in prompt_text  # not the converse path
     assert result.doc_chunks  # documents reached the episode
+
+
+def test_converse_turn_with_only_old_unrelated_files_stays_converse():
+    # The counterweight (docs/document-context-plan.md): a pleasantry in a
+    # conversation that merely HAS an old, unrelated file is still chitchat.
+    # Forcing these to "auto" is what dragged every turn into the document path.
+    store = DocumentStore()
+    store.add("notes.txt", b"Meeting notes: ship the beta on Friday.")
+    stub = StubClient(script=["You're very welcome!"])
+    LoopController(stub).run("thanks", documents=store)
+    prompt_text = " ".join(m.content for m in stub.requests[0].messages)
+    assert "ATTACHED FILES" not in prompt_text
+    assert "warm, friendly assistant" in prompt_text  # the converse prompt
 
 
 # --- P2/P3 (docs/file-recognition-plan.md): honest notes + history-aware query
@@ -263,3 +279,185 @@ def test_controller_passes_history_as_aux_query():
     assert chunks and any("4200" in c.text for c in chunks)
     # ranked hit (positive score), not the lead-chunks fallback
     assert chunks[0].score > 0
+
+
+# --- Document salience (docs/document-context-plan.md): the counterweight to
+# the anti-under-use tuning. An unrelated question must NOT drag the attached
+# file into the prompt as authoritative source material.
+
+
+def _prompt_of(stub) -> str:
+    return " ".join(m.content for m in stub.requests[0].messages)
+
+
+def _resume_store() -> DocumentStore:
+    store = DocumentStore()
+    store.add(
+        "resume.txt",
+        b"Daniel Jeun. Machine learning engineer. Built a retrieval system "
+        b"over clinical imaging data at NJIT. Skills: Python, PyTorch, BM25.",
+    )
+    return store
+
+
+def test_unrelated_question_gets_neutral_frame_not_source_material():
+    # The reported bug: ask something the file has nothing to do with, and the
+    # agent explains the file. The authoritative frame must not fire.
+    stub = StubClient(script=["ANSWER: Paris."])
+    LoopController(stub).run("what is the capital of France?", documents=_resume_store())
+    prompt = _prompt_of(stub)
+    assert "ATTACHED DOCUMENTS" not in prompt  # no authoritative frame
+    assert "authoritative source material" not in prompt
+    assert "ATTACHED FILES" in prompt  # manifest still there: never deny a file
+
+
+def test_unrelated_question_pulls_in_no_excerpts_at_all():
+    # Small corpus: the full-include bypass would have injected the whole file
+    # verbatim regardless of the question. It must not fire on a background turn.
+    store = _resume_store()
+    assert sum(len(c.text) for c in store.all_chunks()) <= 24_000  # would full-include
+    ctl = LoopController(StubClient())
+    assert ctl._doc_salience("what is the capital of France?", store) == "background"
+    assert ctl._retrieve_documents(
+        "what is the capital of France?", store, salience="background"
+    ) == []
+
+
+def test_zero_recall_background_turn_does_not_fall_back_to_lead_chunks():
+    # The large-corpus path: BM25 finds nothing, and the lead-chunk fallback
+    # used to inject each file's opening anyway. Not on a background turn.
+    store = DocumentStore()
+    store.add("gardening.txt", b"Water tomatoes weekly in summer heat.\n\n" * 400)
+    ctl = LoopController(StubClient())
+    assert ctl._doc_salience("what is 17 times 6?", store) == "background"
+    assert ctl._retrieve_documents(
+        "what is 17 times 6?", store, salience="background"
+    ) == []
+
+
+def test_background_excerpts_carry_the_ignore_instruction():
+    # A background turn CAN still surface a genuinely-scoring excerpt — it just
+    # must arrive framed as optional reference, with the ignore clause.
+    store = _resume_store()
+    ctl = LoopController(StubClient())
+    chunks = ctl._retrieve_documents("pytorch", store, salience="background")
+    frame = ctl._format_doc_context(store.documents, chunks, "background")
+    assert "REFERENCE MATERIAL" in frame
+    assert "IGNORE THEM COMPLETELY" in frame
+    assert "authoritative source material" not in frame
+
+
+# --- the three ways a turn earns the document-directed treatment
+
+
+def test_attaching_a_file_this_turn_is_foreground():
+    ctl = LoopController(StubClient())
+    salience = ctl._doc_salience(
+        "what is the capital of France?", _resume_store(), ["resume.txt"]
+    )
+    assert salience == "foreground"
+
+
+def test_deictic_reference_is_directed_in_english_and_spanish():
+    ctl = LoopController(StubClient())
+    store = _resume_store()
+    for task in (
+        "summarize the document",
+        "what does this file say about skills?",
+        "de que trata el archivo?",
+        "resume el documento",
+    ):
+        assert ctl._doc_salience(task, store) == "directed", task
+
+
+def test_topical_question_is_directed_without_any_reference_word():
+    # A follow-up genuinely about the file's content, naming no file: the BM25
+    # floor is what must catch it, or real doc questions would break.
+    ctl = LoopController(StubClient())
+    assert ctl._doc_salience(
+        "what machine learning frameworks does he know?", _resume_store()
+    ) == "directed"
+
+
+def test_directed_turn_keeps_the_authoritative_frame_and_full_include():
+    stub = StubClient(script=["ANSWER: Python, PyTorch, BM25."])
+    LoopController(stub).run("summarize the document", documents=_resume_store())
+    prompt = _prompt_of(stub)
+    assert "ATTACHED DOCUMENTS" in prompt
+    assert "authoritative source material" in prompt
+    assert "PyTorch" in prompt  # full include still fires where it should
+
+
+def test_gating_can_be_disabled_for_ab():
+    store = _resume_store()
+    from noir_agentic_demo.loop.controller import LoopConfig
+
+    ctl = LoopController(StubClient(), config=LoopConfig(doc_salience_gating=False))
+    assert ctl._doc_salience("what is the capital of France?", store) == "directed"
+
+
+# --- placement + trim order
+
+
+def test_background_doc_block_precedes_history_and_directed_follows_it():
+    store = _resume_store()
+    from noir_agentic_demo.model_client.types import Message
+
+    history = [
+        Message(role="user", content="earlier question"),
+        Message(role="assistant", content="earlier answer"),
+    ]
+    background = StubClient(script=["ANSWER: Paris."])
+    LoopController(background).run(
+        "what is the capital of France?", history=history, documents=store
+    )
+    texts = [m.content for m in background.requests[0].messages]
+    doc_i = next(i for i, t in enumerate(texts) if "ATTACHED FILES" in t)
+    hist_i = next(i for i, t in enumerate(texts) if "earlier question" in t)
+    assert doc_i < hist_i  # trimmed first, and further from the question
+
+    directed = StubClient(script=["ANSWER: Python, PyTorch, BM25."])
+    LoopController(directed).run(
+        "summarize the document", history=history, documents=store
+    )
+    texts = [m.content for m in directed.requests[0].messages]
+    doc_i = next(i for i, t in enumerate(texts) if "ATTACHED FILES" in t)
+    hist_i = next(i for i, t in enumerate(texts) if "earlier question" in t)
+    assert doc_i > hist_i  # adjacent to the question it is about
+
+
+def test_short_anaphoric_followup_stays_directed_via_history():
+    # "explain that more simply" carries no content terms, so BM25 on the task
+    # alone scores nothing — the antecedent turn is the only signal that this
+    # still continues a document discussion.
+    from noir_agentic_demo.model_client.types import Message
+
+    store = _resume_store()
+    ctl = LoopController(StubClient())
+    history = [
+        Message(role="user", content="what machine learning frameworks does he know?"),
+        Message(role="assistant", content="PyTorch, per resume.txt."),
+    ]
+    assert ctl._doc_salience("explain that more simply", store) == "background"
+    assert ctl._doc_salience(
+        "explain that more simply", store, history=history
+    ) == "directed"
+
+
+def test_long_turn_with_a_pronoun_is_not_dragged_back_to_the_documents():
+    # The bound that keeps the anaphora rescue from becoming "any later turn in
+    # a conversation that once discussed a file".
+    from noir_agentic_demo.model_client.types import Message
+
+    store = _resume_store()
+    ctl = LoopController(StubClient())
+    history = [
+        Message(role="user", content="what machine learning frameworks does he know?"),
+        Message(role="assistant", content="PyTorch, per resume.txt."),
+    ]
+    task = (
+        "I am planning a trip to Lisbon next spring and I want to know whether "
+        "it is worth renting a car for the coastal towns nearby"
+    )
+    assert len(task) > 80
+    assert ctl._doc_salience(task, store, history=history) == "background"

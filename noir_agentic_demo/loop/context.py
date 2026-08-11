@@ -17,7 +17,11 @@ class ContextWindow:
     ) -> None:
         self._system = Message(role="system", content=system_prompt)
         self._turns: list[Message] = []
-        self._pinned: Message | None = None
+        # Messages exempt from trimming. A list, not a single slot: a turn can
+        # pin BOTH the live task and the attached-document context it is about
+        # (loop/controller.py), and a single slot silently let the earlier pin
+        # be trimmed away. Identity-compared, so duplicate content is fine.
+        self._pinned: list[Message] = []
         self._budget = token_budget
         # trim down to budget - reserve so remaining() never starts at zero
         self._trim_target = max(1, token_budget - reserve)
@@ -30,7 +34,7 @@ class ContextWindow:
         result) so the native-tool path can replay the protocol turns."""
         self._turns.append(msg)
         if pin:
-            self._pinned = msg  # the live task — never trimmed away
+            self._pinned.append(msg)  # live task / its documents — never trimmed
         self._trim()
 
     def _trim(self) -> None:
@@ -43,7 +47,11 @@ class ContextWindow:
         # Never drop a native tool_call request or its tool result: orphaning
         # either half makes the router reject the next call (protocol violation).
         def droppable(m: Message) -> bool:
-            return m is not self._pinned and not m.tool_calls and m.role != "tool"
+            return (
+                not any(m is p for p in self._pinned)
+                and not m.tool_calls
+                and m.role != "tool"
+            )
 
         while total() > self._trim_target and len(self._turns) > 2:
             for i, m in enumerate(self._turns[:-1]):

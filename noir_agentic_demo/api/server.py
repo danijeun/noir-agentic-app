@@ -934,6 +934,12 @@ def chat(
                 on_consent=on_consent,
                 mode=req.mode,
                 extra_system=extra_system,
+                # Files the user attached to THIS turn: the strongest signal
+                # that the turn is about them (docs/document-context-plan.md).
+                # Previously this was resolved for display chips only and
+                # thrown away before retrieval, so an old upload and a
+                # just-attached one were indistinguishable to the loop.
+                attached_files=[m.name for m in attached],
                 evaluate=False,  # no LLM-judge call on the live path
             )
         except openai.APIStatusError as exc:

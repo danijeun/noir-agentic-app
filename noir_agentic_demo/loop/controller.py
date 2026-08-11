@@ -26,6 +26,7 @@ from noir_agentic_demo.loop.prompts import (
     CONCISE_SCHEDULE_HINT,
     CONVERSE_SYSTEM_PROMPT,
     DOCUMENT_CONTEXT_FRAME,
+    DOCUMENT_CONTEXT_FRAME_BACKGROUND,
     DUPLICATE_QUERY_OBSERVATION,
     FILE_MANIFEST_FRAME,
     PROJECT_INSTRUCTIONS_FRAME,
@@ -120,6 +121,55 @@ def _is_refusal(answer: str, *, max_chars: int) -> bool:
     return bool(text) and len(text) <= max_chars and bool(_REFUSAL_CUES.search(text))
 
 
+# Deictic reference to an uploaded file: the turn is ABOUT the documents even
+# though the user attached nothing new this turn ("summarize it", "what does the
+# pdf say", "de que trata el archivo"). Multilingual because the app mirrors the
+# user's language (EN/ES cover the observed usage; extend as needed). Kept
+# deliberately broad — a false positive here only restores the previous, more
+# document-eager behavior, while a false negative would hide a file the user
+# explicitly asked about.
+_DOC_REFERENCE_CUES = re.compile(
+    r"\b(?:this|that|the|attached|uploaded|my)\s+"
+    r"(?:file|files|document|documents|doc|docs|pdf|paper|attachment|report|"
+    r"spreadsheet|slides?|image)\b"
+    r"|\b(?:el|la|los|las|este|esta|estos|estas|mi|mis)\s+"
+    r"(?:archivo|archivos|documento|documentos|pdf|papel|informe|adjunto|"
+    r"imagen|hoja)\b"
+    r"|\b(?:summar(?:ize|y|ise)|resum(?:e|en|ir)|tl;?dr)\b"
+    r"|\b(?:according to|per)\s+the\s+(?:file|document|pdf|attachment)\b",
+    re.IGNORECASE,
+)
+
+# A short turn that leans entirely on its antecedent ("explain that in simpler
+# terms", "y el numero exacto?"). It carries no content terms of its own, so
+# BM25 against the task alone can never score it — the previous turn's
+# vocabulary is the only thing that can say whether it is still about the
+# documents. Bounded to SHORT turns so this stays the anaphora case it is meant
+# for and never becomes "any turn in a conversation that once had a file".
+_ANAPHORIC_CUES = re.compile(
+    r"\b(?:it|its|that|this|these|those|them|they|the same|the latter|"
+    r"eso|esto|esa|ese|estos|estas|lo mismo|ello)\b",
+    re.IGNORECASE,
+)
+_ANAPHORIC_MAX_CHARS = 80
+
+# Document salience for one turn (docs/document-context-plan.md).
+#   foreground — the user attached files to THIS turn; the turn is about them.
+#   directed   — nothing attached now, but the question references the documents
+#                or genuinely matches them; treat like foreground.
+#   background — files exist, this question is not about them. Manifest only,
+#                excerpts only if they truly score, neutral frame, trimmed first.
+DocSalience = str
+
+# Minimum BM25 score for a retrieval hit to count as evidence that an
+# unattached, unreferenced question is really about the documents. BM25 scores
+# are unnormalized, but a hit below this is a stopword-ish or expansion-term
+# coincidence rather than a topical match (expansion terms enter at PRF_WEIGHT
+# 0.4 and history terms at AUX_WEIGHT 0.35, so weak scores are easy to
+# manufacture — see documents/rank.py).
+DOC_DIRECTED_SCORE_FLOOR = 1.0
+
+
 class LoopConfig(BaseModel):
     L: int = 4
     # Working context budget. Sized for nano's 64K window at 56K; Nemotron-3-Super
@@ -199,6 +249,16 @@ class LoopConfig(BaseModel):
     # path and its tests are unchanged; enabled in production via Runner.
     refusal_retry: bool = False
     refusal_max_chars: int = 900  # above this an answer has real content, not just a refusal
+    # Per-turn document salience (docs/document-context-plan.md, 2026-08-11).
+    # When ON, a turn whose question is NOT about the attached files gets the
+    # manifest plus genuinely-scoring excerpts only — no full-include bypass, no
+    # lead-chunk fallback, no per-doc coverage floor, and a neutral frame that
+    # says to ignore irrelevant excerpts. Those three inclusion guarantees were
+    # each added to fix documents being UNDER-used; they overshot into the agent
+    # explaining the last attached file in answer to unrelated questions. This
+    # keeps them for foreground/directed turns and drops them for background
+    # ones. Toggle OFF to restore the old always-include behavior.
+    doc_salience_gating: bool = True
 
 
 class LoopController:
@@ -225,15 +285,22 @@ class LoopController:
         extra_system: "str | None" = None,
         on_reasoning: "OnReasoning | None" = None,
         on_phase: "OnPhase | None" = None,
+        attached_files: "list[str] | None" = None,
     ) -> EpisodeResult:
         # Callers that already classified (e.g. Runner.run_episode) pass the mode
         # in so we don't re-run classify — which, with an LLM-backed mode router,
         # is a full redundant router round-trip per episode.
         mode = mode or self._mode_router.classify(task)
-        # A turn with uploaded files is never chitchat: the converse fast-path
-        # builds its own context and would make the files structurally
-        # unreachable ("mira este archivo" must not skip the documents).
-        if mode == "converse" and documents is not None and documents.documents:
+        # How much this turn is ABOUT the attached files (see _doc_salience).
+        # Computed before the converse check because it decides it.
+        salience = self._doc_salience(task, documents, attached_files, history)
+        # A turn that is about uploaded files is never chitchat: the converse
+        # fast-path builds its own context and would make the files structurally
+        # unreachable ("mira este archivo" must not skip the documents). A bare
+        # pleasantry in a conversation that merely HAS old files attached is
+        # still chitchat, though — upgrading those was part of what dragged
+        # every turn into the document-explaining path.
+        if mode == "converse" and salience != "background":
             mode = "auto"
         if mode == "converse":
             return self._converse(task, history, on_step, on_token, on_reasoning)
@@ -274,19 +341,34 @@ class LoopController:
             self._cfg.context_token_budget,
             reserve=self._cfg.min_reserve_tokens,
         )
-        # Replay prior conversation (user inputs + final answers only — never
-        # tool observations or thinking) so follow-ups need no restated context.
-        for msg in (history or [])[-2 * self._cfg.max_history_turns :]:
-            ctx.append(msg.role, msg.content)
         # Local ingest stage (CLAUDE.md §3): retrieve only the relevant chunks of
         # any uploaded documents and fold them in as trusted prompt context. The
         # manifest goes in whenever files exist AT ALL — retrieval can come back
         # empty (unreadable file, vocabulary mismatch) and the model must still
         # know the files are there rather than deny them.
-        doc_chunks = self._retrieve_documents(task, documents, history)
+        doc_chunks = self._retrieve_documents(task, documents, history, salience)
         doc_metas = documents.documents if documents is not None else []
-        if doc_metas:
-            ctx.append("user", self._format_doc_context(doc_metas, doc_chunks))
+        doc_context = (
+            self._format_doc_context(doc_metas, doc_chunks, salience)
+            if doc_metas else ""
+        )
+        # Placement by salience (docs/document-context-plan.md). A BACKGROUND
+        # block goes in FIRST, ahead of the replayed conversation: it is then
+        # both further from the question (less recency pull, since it is a
+        # user-role message that otherwise reads as something the user just
+        # said) and the first thing evicted when the context budget binds — the
+        # old ordering trimmed real conversation history while keeping an
+        # irrelevant document. A foreground/directed block keeps its position
+        # adjacent to the question, where it belongs, and is PINNED so
+        # history-trimming can never drop the material the turn is about.
+        if doc_context and salience == "background":
+            ctx.append("user", doc_context)
+        # Replay prior conversation (user inputs + final answers only — never
+        # tool observations or thinking) so follow-ups need no restated context.
+        for msg in (history or [])[-2 * self._cfg.max_history_turns :]:
+            ctx.append(msg.role, msg.content)
+        if doc_context and salience != "background":
+            ctx.append("user", doc_context, pin=True)
         ctx.append("user", task, pin=True)
         steps: list[StepRecord] = []
         traces: list[StepTrace] = []
@@ -686,11 +768,67 @@ class LoopController:
     _AUX_HISTORY_TURNS = 2
     _AUX_HISTORY_CHARS = 800
 
+    def _doc_salience(
+        self,
+        task: str,
+        documents: DocumentStore | None,
+        attached_files: "list[str] | None" = None,
+        history: list[Message] | None = None,
+    ) -> DocSalience:
+        """How much this turn is ABOUT the attached files
+        (docs/document-context-plan.md).
+
+        - "foreground": the user attached files to THIS turn. Whatever they
+          asked, the files are the subject — this is the signal the server
+          already had (`ChatRequest.file_ids`) and used only to draw chips.
+        - "directed": nothing attached now, but the question names a document
+          deictically ("summarize the pdf") or genuinely matches one above the
+          BM25 floor. Follow-ups about an earlier upload land here.
+        - "background": files exist, this question is not about them.
+
+        Local only — regex plus the BM25 index that retrieval builds anyway, so
+        this costs no router call and no egress."""
+        if documents is None or len(documents) == 0:
+            return "background"
+        if not self._cfg.doc_salience_gating:
+            # A/B escape hatch: treat every turn as document-directed, i.e. the
+            # pre-2026-08-11 always-include behavior.
+            return "directed"
+        if attached_files:
+            return "foreground"
+        if _DOC_REFERENCE_CUES.search(task or ""):
+            return "directed"
+        # No explicit signal — let the corpus speak. A real topical match scores
+        # well above the floor; a stopword/expansion coincidence does not.
+        # Deliberately WITHOUT aux_query: recent-history terms (AUX_WEIGHT) would
+        # make this circular, keeping every later turn of a conversation pinned
+        # to a file it once discussed.
+        hits = documents.retrieve(task, k=1)
+        if hits and hits[0].score >= DOC_DIRECTED_SCORE_FLOOR:
+            return "directed"
+        # The one case where history legitimately decides: a SHORT anaphoric
+        # follow-up ("explain that more simply") carries no content terms of its
+        # own, so the check above cannot fire even when the turn plainly
+        # continues a document discussion. Here the antecedent's vocabulary is
+        # the only available signal — which is exactly what aux_query is for —
+        # and the length bound keeps it from generalizing into the circular case.
+        if len(task or "") <= _ANAPHORIC_MAX_CHARS and _ANAPHORIC_CUES.search(task or ""):
+            recent_user = [m.content for m in (history or []) if m.role == "user"]
+            aux = " ".join(recent_user[-self._AUX_HISTORY_TURNS :])[
+                -self._AUX_HISTORY_CHARS :
+            ]
+            if aux:
+                hits = documents.retrieve(task, k=1, aux_query=aux)
+                if hits and hits[0].score >= DOC_DIRECTED_SCORE_FLOOR:
+                    return "directed"
+        return "background"
+
     def _retrieve_documents(
         self,
         task: str,
         documents: DocumentStore | None,
         history: list[Message] | None = None,
+        salience: DocSalience = "directed",
     ) -> list[DocChunkRef]:
         """Chunks to fold into the prompt, never silently empty while readable
         content exists: a small corpus is included whole (ranking it only risks
@@ -698,9 +836,29 @@ class LoopController:
         downweighted auxiliary terms, so an anaphoric follow-up ("and the exact
         number?") still finds what its antecedent turn was about — and a
         zero-recall ranking (generic query — "summarize this file" shares no
-        terms with the file) falls back to each file's leading chunks."""
+        terms with the file) falls back to each file's leading chunks.
+
+        All three of those inclusion guarantees are conditional on the turn
+        being ABOUT the documents. On a "background" turn they are exactly the
+        wrong behavior — they are what put an irrelevant file in front of the
+        model and got it explained back (docs/document-context-plan.md) — so
+        that turn gets ranked hits only, and only ones that actually score."""
         if documents is None or len(documents) == 0:
             return []
+        if salience == "background":
+            # No full-include, no lead-chunk fallback, no per-doc floor. BM25
+            # already drops zero-score chunks, so an unrelated upload
+            # contributes nothing at all — which is the point.
+            recent_user = [m.content for m in (history or []) if m.role == "user"]
+            aux = " ".join(recent_user[-self._AUX_HISTORY_TURNS :])[
+                -self._AUX_HISTORY_CHARS :
+            ]
+            return [
+                DocChunkRef(doc=r.doc, index=r.index, text=r.text, score=r.score)
+                for r in documents.retrieve(
+                    task, k=self._cfg.doc_chunks_k, aux_query=aux
+                )
+            ]
         corpus = documents.all_chunks()
         if sum(len(c.text) for c in corpus) <= self._cfg.doc_full_include_chars:
             hits = corpus
@@ -776,10 +934,18 @@ class LoopController:
         return out
 
     @staticmethod
-    def _format_doc_context(metas: list, chunks: list[DocChunkRef]) -> str:
+    def _format_doc_context(
+        metas: list, chunks: list[DocChunkRef], salience: DocSalience = "directed"
+    ) -> str:
         """Manifest of every uploaded file (always), followed by the selected
         excerpts (when any). `metas` duck-types ExtractedDoc/StoredFileMeta:
-        name + note are what the model needs to acknowledge unreadable files."""
+        name + note are what the model needs to acknowledge unreadable files.
+
+        `salience` picks the excerpt frame: the authoritative "source material,
+        answer thoroughly from these" framing when the turn is about the files,
+        and a neutral "reference material, ignore if irrelevant" framing when it
+        is not. The manifest itself is unconditional either way — the model must
+        always know the files exist so it never denies a file the user can see."""
         listing = "\n".join(
             f"- {m.name}" + (f" — {m.note}" if getattr(m, "note", "") else "")
             for m in metas
@@ -792,11 +958,12 @@ class LoopController:
             # Every distinct file the excerpts draw from (upload order preserved)
             # so the frame names them all rather than biasing toward the first.
             doc_names = ", ".join(dict.fromkeys(c.doc for c in chunks))
-            parts.append(
-                DOCUMENT_CONTEXT_FRAME.format(
-                    doc_names=doc_names, excerpts=excerpts
-                )
+            frame = (
+                DOCUMENT_CONTEXT_FRAME_BACKGROUND
+                if salience == "background"
+                else DOCUMENT_CONTEXT_FRAME
             )
+            parts.append(frame.format(doc_names=doc_names, excerpts=excerpts))
         return "\n\n".join(parts)
 
     def _synthesize(
