@@ -30,6 +30,7 @@ from noir_agentic_demo.loop.prompts import (
     FILE_MANIFEST_FRAME,
     PROJECT_INSTRUCTIONS_FRAME,
     REPARSE_PROMPT,
+    RESYNTHESIS_NUDGE,
     SYNTHESIS_PROMPT,
     SYSTEM_PROMPT,
     SYSTEM_PROMPT_NATIVE,
@@ -87,6 +88,36 @@ _SCHEDULE_CUES = re.compile(
 
 def _is_schedule_query(task: str) -> bool:
     return bool(_SCHEDULE_CUES.search(task or ""))
+
+
+# Refusal shapes (F4, docs/answer-quality-plan.md). A synthesis that ends in one
+# of these while sources WERE gathered is the failure we are hunting: the facts
+# needed to answer were on the host and the answer threw them away. Deliberately
+# does NOT match "could not be confirmed"/"unconfirmed" — the F1 synthesis prompt
+# asks for exactly that phrasing in the one-clause uncertainty note, and matching
+# it would retry good answers.
+_REFUSAL_CUES = re.compile(
+    r"(?i)("
+    r"could not be (?:determined|found|established|identified)"
+    r"|cannot be (?:determined|found|established|identified)"
+    r"|could ?n[o']t be (?:determined|found|established|identified)"
+    r"|(?:information|answer|address|name|distance) could not be found"
+    r"|unable to determine"
+    r"|do(?:es)? not (?:specify|provide|indicate|contain|mention) (?:which|the|any)"
+    r"|no (?:information|data|details?) (?:was |were )?(?:available|found|provided)"
+    r"|not (?:be )?(?:determined|specified|provided) (?:from|in) the"
+    r")"
+)
+
+
+def _is_refusal(answer: str, *, max_chars: int) -> bool:
+    """A refusal is a refusal CUE in a SHORT answer. Length is the discriminator:
+    a good answer that merely carries a one-clause "x could not be confirmed"
+    hedge still leads with substance and runs long, whereas the failure mode is a
+    couple of sentences whose whole content is the refusal. False positives cost
+    one extra synthesis call, never correctness — so we bias toward retrying."""
+    text = (answer or "").strip()
+    return bool(text) and len(text) <= max_chars and bool(_REFUSAL_CUES.search(text))
 
 
 class LoopConfig(BaseModel):
@@ -157,6 +188,17 @@ class LoopConfig(BaseModel):
     # NOIR_CONCISE_SCHEDULE_ANSWERS in Runner.
     concise_schedule_answers: bool = False
     schedule_answer_max_tokens: int = 400
+    # Refusal guard (F4, docs/answer-quality-plan.md). When a synthesis comes back
+    # as a refusal ("could not be determined") even though sources WERE gathered,
+    # spend ONE more synthesis call that restates the fact-fusion rule as an
+    # instruction. Fires only on the failure path, so it costs nothing on a turn
+    # that already answered. The retry does NOT stream (the refusal has usually
+    # already been streamed; the `final` event carries the authoritative answer
+    # and the UI replaces the streamed text with it — same mechanism the existing
+    # `synthesize_answer` polish path relies on). Defaults OFF here so the legacy
+    # path and its tests are unchanged; enabled in production via Runner.
+    refusal_retry: bool = False
+    refusal_max_chars: int = 900  # above this an answer has real content, not just a refusal
 
 
 class LoopController:
@@ -279,6 +321,7 @@ class LoopController:
                 answer = synth or answer or (
                     "(no answer could be synthesized from the information gathered)"
                 )
+                answer = self._guard_refusal(answer, ctx, preset, traces)
                 traces.append(
                     StepTrace(step=step, visible=answer, thinking=synth_thinking)
                 )
@@ -394,6 +437,7 @@ class LoopController:
                 answer = synth or answer or (
                     "(no answer could be synthesized from the information gathered)"
                 )
+                answer = self._guard_refusal(answer, ctx, preset, traces + [trace])
                 trace.visible = answer
                 if synth_thinking:
                     trace.thinking = (
@@ -763,6 +807,7 @@ class LoopController:
         on_reasoning: "OnToken | None" = None,
         *,
         concise_schedule: bool = False,
+        nudge: bool = False,
     ) -> "tuple[str, Usage, str]":
         """One extra router call to produce/polish a tool-grounded answer.
         Returns (visible_answer, usage, reasoning_trace).
@@ -784,6 +829,12 @@ class LoopController:
         if concise_schedule:
             prompt = SYNTHESIS_PROMPT + CONCISE_SCHEDULE_HINT
             max_tokens = self._cfg.schedule_answer_max_tokens
+        if nudge:
+            # Refusal retry (F4): the base prompt already permits fact fusion, and
+            # the model refused anyway — so restate it as a direct instruction.
+            # Full token budget: a compact-schedule cap would re-starve the retry.
+            prompt = SYNTHESIS_PROMPT + RESYNTHESIS_NUDGE
+            max_tokens = self._cfg.synthesis_max_tokens
         ctx.append("user", prompt)
         resp = self._complete(
             CompletionRequest(
@@ -801,6 +852,30 @@ class LoopController:
         # resp.reasoning carries the trace when the router returns it separately
         # (thinking ON); fall back to any inline <think> block split from content.
         return visible.strip(), resp.usage, (resp.reasoning or thinking).strip()
+
+    def _guard_refusal(
+        self, answer: str, ctx: ContextWindow, preset, traces: list[StepTrace]
+    ) -> str:
+        """Last line of defence against the failure this whole plan targets: an
+        answer that refuses while the facts needed to answer are sitting in the
+        conversation (docs/answer-quality-plan.md §1). Fires only when BOTH hold —
+        the answer looks like a refusal, and at least one source was actually
+        retrieved — then spends one synthesis call that restates the fact-fusion
+        rule as an instruction rather than a permission.
+
+        If the retry ALSO refuses we keep it: at that point the refusal is
+        probably honest, and shipping a second guess would be worse. Deliberately
+        non-streaming (see LoopConfig.refusal_retry)."""
+        if not self._cfg.refusal_retry:
+            return answer
+        if not _is_refusal(answer, max_chars=self._cfg.refusal_max_chars):
+            return answer
+        if not any(t.sources for t in traces):
+            return answer  # nothing was retrieved — the refusal is honest
+        retry, _, _ = self._synthesize(ctx, preset, nudge=True)
+        if not retry or _is_refusal(retry, max_chars=self._cfg.refusal_max_chars):
+            return answer
+        return retry
 
     def _run_tool(
         self,

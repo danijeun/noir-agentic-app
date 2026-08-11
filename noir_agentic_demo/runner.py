@@ -149,6 +149,10 @@ class Runner:
                 native_tools=os.environ.get("NOIR_NATIVE_TOOLS", "0") == "1",
                 stream_answer_after_search=True,
                 low_effort_decision=True,
+                # Refusal guard (F4, docs/answer-quality-plan.md): never ship
+                # "the information could not be determined" when sources were
+                # actually retrieved. One extra synthesis call, failure path only.
+                refusal_retry=True,
                 # Opt-in (default OFF): compact answers for schedule-shaped
                 # queries (weekly hours, timetables) — trades enumerate-every-day
                 # completeness for a much shorter, faster synthesis. Facts are

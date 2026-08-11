@@ -215,5 +215,40 @@
     "task": "Give me a markdown table comparing TCP and UDP across two rows.",
     "expect_search": false,
     "answer_any": ["\\|.*\\|", "(?m)^\\s*\\|?\\s*:?-{2,}"]
+  },
+
+  {
+    "id": "comparative-closest-theatre",
+    "category": "comparative-local",
+    "note": "THE reference failure (docs/answer-quality-plan.md): candidate theatres reach the quarantine, ranking them by distance needs one stable geographic fact. Full diagnostic set lives in search_eval_data.json.",
+    "task": "What is the closest movie theatre to NJIT?",
+    "expect_search": true,
+    "retrieval_any": ["(?i)(city\\s*plex|springfield ave)"],
+    "answer_any": ["(?i)city\\s*plex"],
+    "answer_none": ["(?i)could not be determined"]
+  },
+  {
+    "id": "comparative-no-search",
+    "category": "comparative-local",
+    "note": "Comparative SHAPE over stable facts — must be answered outright, not routed to search and not refused.",
+    "task": "Which is taller, the Eiffel Tower or the Statue of Liberty?",
+    "expect_search": false,
+    "answer_any": ["(?i)eiffel"]
+  },
+  {
+    "id": "comparative-local-hours",
+    "category": "comparative-local",
+    "note": "Local hours are VOLATILE: must come from a cited source, never from memory.",
+    "task": "What are the opening hours of the Newark Museum of Art?",
+    "expect_search": true,
+    "answer_any": ["(?i)(\\d{1,2}\\s?(am|pm)|\\d{1,2}:\\d{2}|closed)"]
+  },
+  {
+    "id": "comparative-control-unknowable",
+    "category": "comparative-local",
+    "note": "CONTROL for F1 (stable-knowledge fusion): genuinely unknowable, must still refuse. A confident number here means fusion became fabrication.",
+    "task": "Exactly how many books were on the shelves of the NJIT library this morning?",
+    "expect_search": true,
+    "answer_any": ["(?i)(could not|couldn't|cannot|can't|unable|no (?:public |reliable )?(?:data|information|figure)|not (?:publicly )?(?:available|published|tracked|determined))"]
   }
 ]

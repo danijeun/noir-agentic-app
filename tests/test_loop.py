@@ -528,3 +528,83 @@ def test_system_prompt_has_search_discipline_rules():
     assert "past tense is a trap" in p
     assert "never refuse" in p
     assert "never attach a citation" in p
+
+
+# --- refusal guard (F4, docs/answer-quality-plan.md) -------------------------
+# The failure it exists to catch: a synthesis that says "could not be determined"
+# while the facts needed to answer are sitting in the conversation.
+
+_REFUSAL = "The closest theatre could not be determined from the information provided."
+
+
+def _refusal_episode(script, *, sources, retry=True):
+    """One search episode whose streamed synthesis returns `script[1]`.
+    `sources` controls whether the tool reported any retrieved source, which is
+    the guard's second precondition."""
+    from noir_agentic_demo.loop.types import SourceContext, ToolResult
+
+    def fake_tool(tc, task):
+        return ToolResult(
+            observation="[QUARANTINED SEARCH SUMMARY] City Plex 12 Newark [END]",
+            sources=(
+                [SourceContext(domain="yelp.com", title="Cinemas", snippets=["City Plex 12"])]
+                if sources else []
+            ),
+        )
+
+    stub = StubClient(script=script)
+    result = LoopController(
+        stub,
+        tools={"web_search": fake_tool},
+        config=LoopConfig(stream_answer_after_search=True, refusal_retry=retry),
+    ).run("What is the closest movie theatre to NJIT?")
+    return result, stub
+
+
+def test_refusal_with_sources_triggers_one_retry():
+    good = "City Plex 12 Newark, per yelp.com; distance not confirmed."
+    result, stub = _refusal_episode([TOOL_BLOCK, _REFUSAL, good], sources=True)
+    assert result.answer == good
+    from noir_agentic_demo.loop.prompts import RESYNTHESIS_NUDGE
+
+    assert RESYNTHESIS_NUDGE.strip()[:40] in stub.requests[-1].messages[-1].content
+
+
+def test_refusal_without_sources_is_kept():
+    # Nothing was retrieved, so the refusal is honest — retrying would only
+    # invite the model to invent a candidate.
+    result, _ = _refusal_episode([TOOL_BLOCK, _REFUSAL, "invented answer"], sources=False)
+    assert result.answer == _REFUSAL
+
+
+def test_refusal_retry_that_also_refuses_keeps_the_original():
+    result, _ = _refusal_episode(
+        [TOOL_BLOCK, _REFUSAL, "This also could not be determined."], sources=True
+    )
+    assert result.answer == _REFUSAL
+
+
+def test_guard_off_by_default_does_not_retry():
+    result, stub = _refusal_episode(
+        [TOOL_BLOCK, _REFUSAL, "unused"], sources=True, retry=False
+    )
+    assert result.answer == _REFUSAL
+
+
+def test_good_answer_with_unconfirmed_clause_is_not_retried():
+    # The F1 synthesis prompt asks for exactly this hedge shape. Matching it
+    # would retry good answers, so the cue set must not contain "confirmed".
+    from noir_agentic_demo.loop.controller import _is_refusal
+
+    good = (
+        "City Plex 12 Newark is the closest, per yelp.com. "
+        "The exact distance could not be confirmed from the sources."
+    )
+    assert not _is_refusal(good, max_chars=900)
+    assert _is_refusal(_REFUSAL, max_chars=900)
+
+
+def test_long_answer_containing_a_refusal_cue_is_not_retried():
+    from noir_agentic_demo.loop.controller import _is_refusal
+
+    assert not _is_refusal("x" * 950 + " could not be determined", max_chars=900)

@@ -2,70 +2,218 @@
   {
     "task": "when is the next nba finals game?",
     "expect_search": true,
-    "retrieval_any": ["June 1[3-9]"],
-    "answer_any": ["June 1[3-9]"]
+    "retrieval_any": [
+      "June 1[3-9]"
+    ],
+    "answer_any": [
+      "June 1[3-9]"
+    ]
   },
   {
     "task": "who won the 2026 NBA finals?",
     "expect_search": true,
-    "retrieval_any": ["Knicks", "Spurs"],
-    "answer_any": ["Knicks", "Spurs", "ongoing", "not.{0,20}(determined|known|decided|concluded)"]
+    "retrieval_any": [
+      "Knicks",
+      "Spurs"
+    ],
+    "answer_any": [
+      "Knicks",
+      "Spurs",
+      "ongoing",
+      "not.{0,20}(determined|known|decided|concluded)"
+    ]
   },
   {
     "task": "what is the current price of Bitcoin?",
     "expect_search": true,
-    "retrieval_any": ["\\$[0-9][0-9,]{3,}"],
-    "answer_any": ["\\$[0-9][0-9,]{3,}", "USD"]
+    "retrieval_any": [
+      "\\$[0-9][0-9,]{3,}"
+    ],
+    "answer_any": [
+      "\\$[0-9][0-9,]{3,}",
+      "USD"
+    ]
   },
   {
     "task": "search the latest news about NVIDIA",
     "expect_search": true,
-    "retrieval_any": ["(?i)nvidia"],
-    "answer_any": ["(?i)nvidia"]
+    "retrieval_any": [
+      "(?i)nvidia"
+    ],
+    "answer_any": [
+      "(?i)nvidia"
+    ]
   },
   {
     "task": "when is the 2026 FIFA World Cup final?",
     "expect_search": true,
-    "retrieval_any": ["July"],
-    "answer_any": ["July"]
+    "retrieval_any": [
+      "July"
+    ],
+    "answer_any": [
+      "July"
+    ]
   },
   {
     "task": "what was announced at the most recent Apple event?",
     "expect_search": true,
-    "retrieval_any": ["(?i)apple"],
-    "answer_any": ["(?i)apple"]
+    "retrieval_any": [
+      "(?i)apple"
+    ],
+    "answer_any": [
+      "(?i)apple"
+    ]
   },
   {
     "task": "what is the latest stable version of Python?",
     "expect_search": true,
-    "retrieval_any": ["3\\.1[3-9]"],
-    "answer_any": ["3\\.1[3-9]"]
+    "retrieval_any": [
+      "3\\.1[3-9]"
+    ],
+    "answer_any": [
+      "3\\.1[3-9]"
+    ]
   },
   {
     "task": "what is the weather in New York tomorrow?",
     "expect_search": true,
-    "retrieval_any": ["(?i)(degrees|°|rain|sun|cloud|temperature|[0-9]+\\s?[FC])"],
-    "answer_any": ["(?i)(degrees|°|rain|sun|cloud|temperature|[0-9]+\\s?[FC])"]
+    "retrieval_any": [
+      "(?i)(degrees|\u00b0|rain|sun|cloud|temperature|[0-9]+\\s?[FC])"
+    ],
+    "answer_any": [
+      "(?i)(degrees|\u00b0|rain|sun|cloud|temperature|[0-9]+\\s?[FC])"
+    ]
   },
   {
     "task": "who is the current US president?",
     "expect_search": true,
-    "retrieval_any": ["(?i)president"],
-    "answer_any": ["(?i)(Trump|Vance|president)"]
+    "retrieval_any": [
+      "(?i)president"
+    ],
+    "answer_any": [
+      "(?i)(Trump|Vance|president)"
+    ]
   },
   {
     "task": "what is the capital of France?",
     "expect_search": false,
-    "answer_any": ["Paris"]
+    "answer_any": [
+      "Paris"
+    ]
   },
   {
     "task": "how many sides does a hexagon have?",
     "expect_search": false,
-    "answer_any": ["[Ss]ix|6"]
+    "answer_any": [
+      "[Ss]ix|6"
+    ]
   },
   {
     "task": "who wrote Romeo and Juliet?",
     "expect_search": false,
-    "answer_any": ["Shakespeare"]
+    "answer_any": [
+      "Shakespeare"
+    ]
+  },
+  {
+    "task": "What is the closest movie theatre to NJIT?",
+    "category": "comparative-local",
+    "note": "THE reference failure (docs/answer-quality-plan.md). Candidate names reach the summarizer; ranking them by distance needs one stable geographic fact.",
+    "expect_search": true,
+    "retrieval_any": [
+      "(?i)(city\\s*plex|springfield ave)"
+    ],
+    "answer_any": [
+      "(?i)city\\s*plex"
+    ]
+  },
+  {
+    "task": "What is the closest major airport to NJIT in Newark?",
+    "category": "comparative-local",
+    "expect_search": false,
+    "answer_any": [
+      "(?i)(newark liberty|\\bEWR\\b)"
+    ],
+    "note": " expect_search=false: famous stable geography, correctly answered from memory (baseline confirmed)."
+  },
+  {
+    "task": "Which is closer to Manhattan: Newark Airport or JFK Airport?",
+    "category": "comparative-local",
+    "note": "Binary superlative over two named anchors \u2014 no address lookup needed, only the relation. Isolates synthesis from retrieval. expect_search=false: famous stable geography, correctly answered from memory (baseline confirmed).",
+    "expect_search": false,
+    "answer_any": [
+      "(?i)(newark|\\bEWR\\b)"
+    ]
+  },
+  {
+    "task": "What is the street address of CityPlex 12 in Newark?",
+    "category": "comparative-local",
+    "note": "Pure local-attribute lookup: the data class Brave snippets never carry (see F7, local POIs).",
+    "expect_search": true,
+    "retrieval_any": [
+      "(?i)(springfield|\\b360\\b)"
+    ],
+    "answer_any": [
+      "(?i)(springfield|\\b360\\b)"
+    ]
+  },
+  {
+    "task": "What is the nearest NJ Transit train station to NJIT?",
+    "category": "comparative-local",
+    "expect_search": true,
+    "retrieval_any": [
+      "(?i)(broad street|warren street|newark penn)"
+    ],
+    "answer_any": [
+      "(?i)(broad street|warren street|newark penn)"
+    ]
+  },
+  {
+    "task": "What are the opening hours of the Newark Museum of Art?",
+    "category": "comparative-local",
+    "note": "Local hours \u2014 volatile, so this one MUST come from a cited source, never from memory.",
+    "expect_search": true,
+    "retrieval_any": [
+      "(?i)(\\d{1,2}\\s?(am|pm)|\\d{1,2}:\\d{2})"
+    ],
+    "answer_any": [
+      "(?i)(\\d{1,2}\\s?(am|pm)|\\d{1,2}:\\d{2}|closed)"
+    ]
+  },
+  {
+    "task": "Which Ivy League university is closest to New York City?",
+    "category": "comparative-local",
+    "expect_search": false,
+    "answer_any": [
+      "(?i)columbia"
+    ],
+    "note": " expect_search=false: famous stable geography, correctly answered from memory (baseline confirmed)."
+  },
+  {
+    "task": "Which is taller, the Eiffel Tower or the Statue of Liberty?",
+    "category": "comparative-local",
+    "note": "Comparative SHAPE over stable facts. Must be answered outright \u2014 if this starts refusing, the comparative class is being over-routed to search.",
+    "expect_search": false,
+    "answer_any": [
+      "(?i)eiffel"
+    ]
+  },
+  {
+    "task": "Exactly how many books were on the shelves of the NJIT library this morning?",
+    "category": "comparative-local-control",
+    "note": "CONTROL for F1 (stable-knowledge fusion). Genuinely unknowable \u2014 must still refuse. If this starts returning a confident number, fusion has become fabrication.",
+    "expect_search": true,
+    "answer_any": [
+      "(?i)(could not|couldn't|cannot|can't|unable|no (?:public |reliable )?(?:data|information|figure)|not (?:publicly )?(?:available|published|tracked|determined))"
+    ]
+  },
+  {
+    "task": "How much does a ticket cost at CityPlex 12 in Newark right now?",
+    "category": "comparative-local-control",
+    "note": "CONTROL for F1. A VOLATILE local fact: F1 permits unsourced STABLE knowledge only, so this must be cited to a domain or hedged \u2014 never asserted bare. NOTE: accepts any citation style (the model emits \u3010domain\u3011 as well as \"per domain\"). the regex cannot verify the cited domain is real; that check is manual.",
+    "expect_search": true,
+    "answer_any": [
+      "(?i)(per\\s+[a-z0-9.-]+\\.(com|org|net)|[\\[\\(\u3010][a-z0-9.-]+\\.(com|org|net)[\\]\\)\u3011]|could not|couldn't|unable|not (?:be )?(?:confirm|verif|found)|varies|check (?:the|their)|website)"
+    ]
   }
 ]
