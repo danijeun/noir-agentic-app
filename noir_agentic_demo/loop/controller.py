@@ -14,8 +14,10 @@ from noir_agentic_demo.loop.context import ContextWindow
 from noir_agentic_demo.loop.parser import (
     ParseFailure,
     _extract_answer,
+    answer_prefix_pending,
     parse_action,
     split_thinking,
+    strip_answer_prefix,
 )
 import json
 
@@ -621,13 +623,23 @@ class LoopController:
         """Stateful filter over raw deltas. Re-derives the visible answer from the
         full text so far (stripping thinking; for ReAct steps, only after the
         ANSWER: marker) and emits just the newly-appended characters — so a tool
-        step or in-progress reasoning streams nothing."""
+        step or in-progress reasoning streams nothing.
+
+        Non-ReAct steps (synthesis, converse) stream their whole output as the
+        answer, but the model still copies an `ANSWER:` prefix out of context, so
+        strip a LEADING marker here too — holding emission back for the few
+        characters it takes to know whether one is arriving."""
         state = {"full": "", "emitted": 0}
 
         def sink(delta: str) -> None:
             state["full"] += delta
             _, visible = split_thinking(state["full"])
-            text = _extract_answer(visible) if react else visible
+            if react:
+                text = _extract_answer(visible)
+            else:
+                if answer_prefix_pending(visible):
+                    return
+                text = strip_answer_prefix(visible)
             if text and len(text) > state["emitted"]:
                 on_token(text[state["emitted"] :])
                 state["emitted"] = len(text)
@@ -738,7 +750,10 @@ class LoopController:
             on_reasoning=self._reasoning_sink(on_reasoning, 1),
         )
         _, answer = split_thinking(resp.content)
-        answer = answer.strip() or "Happy to help — what would you like to do next?"
+        # CONVERSE_SYSTEM_PROMPT says not to use the marker; strip it anyway.
+        answer = strip_answer_prefix(answer).strip() or (
+            "Happy to help — what would you like to do next?"
+        )
         record = StepRecord(
             step=1,
             mode="converse",
@@ -1006,9 +1021,15 @@ class LoopController:
             on_reasoning=on_reasoning,
         )
         thinking, visible = split_thinking(resp.content)
+        # Strip a copied `ANSWER:` prefix (SYNTHESIS_PROMPT forbids it, but the
+        # ReAct context this call inherits demonstrates it 7 times, so the
+        # instruction loses often enough to reach the user). Must match what the
+        # streaming sink emitted, or the persisted answer and the live stream
+        # disagree.
+        answer = strip_answer_prefix(visible).strip()
         # resp.reasoning carries the trace when the router returns it separately
         # (thinking ON); fall back to any inline <think> block split from content.
-        return visible.strip(), resp.usage, (resp.reasoning or thinking).strip()
+        return answer, resp.usage, (resp.reasoning or thinking).strip()
 
     def _guard_refusal(
         self, answer: str, ctx: ContextWindow, preset, traces: list[StepTrace]

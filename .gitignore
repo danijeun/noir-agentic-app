@@ -9,3 +9,4 @@ web/node_modules/
 web/dist/
 .pytest_cache/
 web/tsconfig.tsbuildinfo
+conversations_store.bak-*/
