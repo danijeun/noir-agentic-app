@@ -39,10 +39,13 @@ The user sees a dialog that "accepted" nothing, and 180 s later an answer with n
 field focused and no keyboard — accepting as proposed is a single unobstructed tap.
 Editing still works by tapping into the field.
 
-Note this is a hypothesis fitted to hard evidence (no request was sent), not a reproduced
-failure — I cannot drive a real iPhone from here. If the next phone test still shows a tap
-that does nothing, the fix to try after this one is `onPointerDown` handlers on the two
-buttons, and the way to confirm it is Web Inspector over USB from a Mac.
+**CONFIRMED 2026-08-13 by the user on the same iPhone: the consent flow works.** The
+auto-focus → keyboard → swallowed-tap chain was the root cause; it was inferred from the
+absence of a request in the log, and the fix verified it.
+
+Lesson worth keeping: a "browser compatibility" bug produced five plausible client-side
+hypotheses from research, and one line of server log killed all of them. Check whether the
+request *exists* before theorising about why it failed.
 
 ### Deployed 2026-08-13 ~04:55 UTC
 
