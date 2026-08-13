@@ -194,15 +194,12 @@ export async function listProjects(): Promise<Project[]> {
   return (await authedFetch("/api/projects")).json();
 }
 
-export async function createProject(
-  name: string,
-  instructions = "",
-): Promise<Project> {
+export async function createProject(name: string): Promise<Project> {
   return (
     await authedFetch("/api/projects", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, instructions }),
+      body: JSON.stringify({ name }),
     })
   ).json();
 }
@@ -213,7 +210,7 @@ export async function getProject(id: string): Promise<Project> {
 
 export async function updateProject(
   id: string,
-  patch: { name?: string; instructions?: string },
+  patch: { name?: string },
 ): Promise<Project> {
   return (
     await authedFetch(`/api/projects/${id}`, {
@@ -280,7 +277,11 @@ export function previewUrl(base: string, fileId: string): string {
 }
 
 export type ChatEvent =
-  | { type: "start"; conversation_id: string }
+  // `pad` is server-side filler on the first line so intermediaries flush the
+  // stream early instead of holding our small chunks; `heartbeat` is the same
+  // idea during idle gaps. Both are contentless and ignored by the UI.
+  | { type: "start"; conversation_id: string; pad?: string }
+  | { type: "heartbeat" }
   | { type: "status"; step: number; text: string }
   | { type: "token"; text: string }
   | { type: "reasoning"; step: number; text: string }
@@ -292,22 +293,67 @@ export type ChatEvent =
       reason: string;
       user_input: string;
       disclosure: string;
+      instance?: string;
     }
+  // The server stopped waiting on a prompt (never acknowledged, or shown but
+  // never answered). The UI takes the dialog down with an explanation instead
+  // of leaving a modal whose decision can no longer be delivered.
+  | { type: "consent_expired"; pending_id: string }
   | { type: "error"; message: string }
   | ({ type: "final" } & Record<string, unknown>);
 
 // Answer a pending search-consent prompt. Same-origin, host-local; this only
 // unblocks the parked episode thread — no content goes anywhere new.
+// `instance` is echoed back from the prompt so the server can distinguish "this
+// decision reached the wrong backend" from "this prompt timed out".
 export async function submitConsent(
   pendingId: string,
   approved: boolean,
   query: string,
   auto: boolean,
+  instance?: string,
 ): Promise<void> {
   await authedFetch("/api/chat/consent", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pending_id: pendingId, approved, query, auto }),
+    body: JSON.stringify({
+      pending_id: pendingId,
+      approved,
+      query,
+      auto,
+      instance: instance ?? null,
+    }),
+  });
+}
+
+// Poll fallback for the `consent_required` stream event. The dialog must not
+// depend on one small NDJSON line surviving the network: if that line is
+// buffered or lost, this route still surfaces the prompt (host-local, read-only
+// — it returns what the server already composed for this user).
+export async function getPendingConsent(): Promise<{
+  pending:
+    | {
+        pending_id: string;
+        query: string;
+        reason: string;
+        user_input: string;
+        disclosure: string;
+        instance?: string;
+      }
+    | null;
+  instance: string;
+}> {
+  return (await authedFetch("/api/chat/pending")).json();
+}
+
+// Tell the server a human is actually looking at the prompt. Until this lands,
+// the episode gives up in seconds rather than parking on a dialog that may
+// never have been delivered. Best-effort: failures are non-fatal.
+export async function ackConsent(pendingId: string): Promise<void> {
+  await authedFetch("/api/chat/consent/ack", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pending_id: pendingId }),
   });
 }
 

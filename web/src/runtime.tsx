@@ -5,6 +5,9 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 import {
+  ackConsent,
+  describeError,
+  getPendingConsent,
   streamChat,
   submitConsent,
   loadConversation,
@@ -141,6 +144,31 @@ export function useNoirRuntime(
   // The in-flight search-consent prompt (null when none). Rendered as a modal by
   // App; resolving it POSTs back and unblocks the parked server episode.
   const [pendingConsent, setPendingConsent] = useState<PendingConsent | null>(null);
+  // In-flight / failed state for the consent POST itself — the dialog stays open
+  // and shows the error rather than closing on a decision that never landed.
+  const [consentBusy, setConsentBusy] = useState(false);
+  const [consentError, setConsentError] = useState<string | null>(null);
+  // Prompts this client has already dealt with (answered, or told they expired).
+  // The poll fallback below can hand us the same prompt the stream already
+  // delivered, and must never resurrect one that is finished.
+  const settledConsentRef = useRef<Set<string>>(new Set());
+
+  // Show a consent prompt from EITHER delivery path (stream event or poll) and
+  // acknowledge it, which is what starts the server's real decision window.
+  // Idempotent by pending_id: re-showing the prompt already on screen would
+  // reset the query the user is halfway through editing.
+  const shownConsentIdRef = useRef<string | null>(null);
+  const showConsent = useCallback((p: PendingConsent) => {
+    if (settledConsentRef.current.has(p.pending_id)) return;
+    if (shownConsentIdRef.current === p.pending_id) return;
+    shownConsentIdRef.current = p.pending_id;
+    setConsentError(null);
+    setConsentBusy(false);
+    setPendingConsent(p);
+    void ackConsent(p.pending_id).catch(() => {
+      // Best-effort: a failed ack costs a short wait, not correctness.
+    });
+  }, []);
   // Composer auto-search toggle. When on, web searches are approved without the
   // per-query consent dialog; the live ref lets runTask read the value at send
   // time without a stale closure. Ticking "auto-consent" in the dialog also
@@ -310,14 +338,24 @@ export function useNoirRuntime(
           } else if (ev.type === "consent_required") {
             // The episode is parked server-side awaiting search consent. Show
             // the modal; the stream stays open and resumes once we POST back.
-            setPendingConsent({
+            // (The poll fallback may have shown this already — showConsent is
+            // idempotent, so whichever path arrives first wins.)
+            showConsent({
               pending_id: ev.pending_id,
               query: ev.query,
               reason: ev.reason,
               user_input: ev.user_input,
               disclosure: ev.disclosure,
+              instance: ev.instance,
             });
             patchLast({ status: "waiting for search consent" });
+          } else if (ev.type === "consent_expired") {
+            // The server stopped waiting. Take the dialog down rather than
+            // leave a modal whose buttons can no longer do anything.
+            settledConsentRef.current.add(ev.pending_id);
+            setPendingConsent((cur) =>
+              cur?.pending_id === ev.pending_id ? null : cur,
+            );
           } else if (ev.type === "token") {
             // Progressive answer: append the delta and drop the waiting state so
             // the text renders live. The `final` event later replaces this with
@@ -378,25 +416,69 @@ export function useNoirRuntime(
   // Answer the in-flight consent prompt. Approving sends the (possibly edited)
   // query verbatim; cancelling declines so the agent answers from its own
   // knowledge. Either way the stream resumes on its own.
-  const onConsentSubmit = useCallback(
-    async (query: string, auto: boolean) => {
+  //
+  // The dialog stays OPEN until the POST succeeds. It used to close first and
+  // the await had no catch, so a rejected consent POST (a 403 from the origin
+  // guard, a lapsed cookie, a pending id that had already timed out) vanished
+  // as an unhandled rejection: no dialog, no error, and an episode still parked
+  // server-side — nothing the user could do (docs/safari-consent-plan.md §1).
+  const answerConsent = useCallback(
+    async (approved: boolean, query: string, auto: boolean) => {
       const p = pendingConsent;
       if (!p) return;
-      setPendingConsent(null);
-      // Ticking auto-consent in the dialog flips the composer toggle on so the
-      // two controls always agree.
-      if (auto) setAutoConsent(true);
-      await submitConsent(p.pending_id, true, query, auto);
+      setConsentBusy(true);
+      setConsentError(null);
+      try {
+        await submitConsent(p.pending_id, approved, query, auto, p.instance);
+        settledConsentRef.current.add(p.pending_id);
+        // Ticking auto-consent in the dialog flips the composer toggle on so
+        // the two controls always agree.
+        if (approved && auto) setAutoConsent(true);
+        setPendingConsent(null);
+      } catch (err) {
+        setConsentError(
+          describeError(err, "Could not send your decision — please try again."),
+        );
+      } finally {
+        setConsentBusy(false);
+      }
     },
     [pendingConsent, setAutoConsent],
   );
 
-  const onConsentCancel = useCallback(async () => {
-    const p = pendingConsent;
-    if (!p) return;
-    setPendingConsent(null);
-    await submitConsent(p.pending_id, false, "", false);
-  }, [pendingConsent]);
+  // Poll fallback (docs/safari-consent-plan.md §4 Tier 2). While a turn is
+  // running and no prompt is on screen, ask the server whether one is waiting.
+  // This is what makes consent survive a stream event that never arrives —
+  // buffered by an intermediary, dropped, or lost to a flaky mobile connection.
+  // Same-origin and host-local: it adds no exposure, only a second way to see
+  // something the server already decided to show this user.
+  useEffect(() => {
+    if (!isRunning || pendingConsent) return;
+    let stop = false;
+    const tick = async () => {
+      try {
+        const { pending } = await getPendingConsent();
+        if (!stop && pending) showConsent(pending);
+      } catch {
+        // Offline/401 — the stream path is still primary; stay quiet.
+      }
+    };
+    const id = setInterval(() => void tick(), 2000);
+    return () => {
+      stop = true;
+      clearInterval(id);
+    };
+  }, [isRunning, pendingConsent, showConsent]);
+
+  const onConsentSubmit = useCallback(
+    (query: string, auto: boolean) => answerConsent(true, query, auto),
+    [answerConsent],
+  );
+
+  const onConsentCancel = useCallback(
+    () => answerConsent(false, "", false),
+    [answerConsent],
+  );
 
   const onNew = useCallback(
     async (message: AppendMessage) => {
@@ -538,6 +620,8 @@ export function useNoirRuntime(
     newThread,
     refreshThreads,
     pendingConsent,
+    consentBusy,
+    consentError,
     onConsentSubmit,
     onConsentCancel,
     autoConsent,

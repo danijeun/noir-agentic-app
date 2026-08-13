@@ -88,16 +88,6 @@ def test_no_documents_means_no_doc_context():
     assert result.doc_chunks == []
 
 
-def test_project_instructions_reach_the_system_prompt():
-    stub = StubClient(script=["ANSWER: ok"])
-    LoopController(stub).run(
-        "What is 2+2?", mode="chat", extra_system="Always answer in pirate speak."
-    )
-    system = stub.requests[0].messages[0].content
-    assert "PROJECT INSTRUCTIONS" in system
-    assert "pirate speak" in system
-
-
 def test_remove_evicts_document_and_chunks():
     store = DocumentStore()
     store.add("a.txt", b"alpha widget throughput numbers here")

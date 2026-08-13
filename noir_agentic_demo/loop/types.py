@@ -48,6 +48,12 @@ class ConsentDecision(BaseModel):
     approved: bool
     query: str
     auto: bool = False
+    # Why a decision was negative, for the audit trail. A user pressing Cancel
+    # and a prompt the browser never answered both arrive here as
+    # `approved=False`, but they mean completely different things when reading a
+    # trace after the fact — one is the privacy gate working, the other is the
+    # UI failing to reach the user (docs/safari-consent-plan.md §0-REV).
+    reason: str | None = None
 
 
 class AgentAction(BaseModel):

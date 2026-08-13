@@ -204,7 +204,6 @@ class Runner:
         on_token: "Callable[[str], None] | None" = None,
         on_consent: "Callable | None" = None,
         mode: "str | None" = None,
-        extra_system: "str | None" = None,
         on_reasoning: "Callable[[int, str], None] | None" = None,
         on_phase: "Callable[[int, str], None] | None" = None,
         attached_files: "list[str] | None" = None,
@@ -234,7 +233,7 @@ class Runner:
         try:
             result = self.controller.run(
                 task, history=history, documents=documents, on_step=on_step,
-                mode=mode, on_token=on_token, extra_system=extra_system,
+                mode=mode, on_token=on_token,
                 on_reasoning=on_reasoning, on_phase=on_phase,
                 attached_files=attached_files,
             )

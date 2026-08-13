@@ -29,7 +29,6 @@ from noir_agentic_demo.loop.prompts import (
     DOCUMENT_CONTEXT_FRAME_BACKGROUND,
     DUPLICATE_QUERY_OBSERVATION,
     FILE_MANIFEST_FRAME,
-    PROJECT_INSTRUCTIONS_FRAME,
     REPARSE_PROMPT,
     RESYNTHESIS_NUDGE,
     SYNTHESIS_PROMPT,
@@ -282,7 +281,6 @@ class LoopController:
         on_step: "Callable[[StepRecord], None] | None" = None,
         mode: "str | None" = None,
         on_token: "OnToken | None" = None,
-        extra_system: "str | None" = None,
         on_reasoning: "OnReasoning | None" = None,
         on_phase: "OnPhase | None" = None,
         attached_files: "list[str] | None" = None,
@@ -304,13 +302,6 @@ class LoopController:
             mode = "auto"
         if mode == "converse":
             return self._converse(task, history, on_step, on_token, on_reasoning)
-        # Project custom instructions (CLAUDE.md §3): trusted, user-provided
-        # context folded into the system prompt for every chat in the project.
-        instruction_block = (
-            PROJECT_INSTRUCTIONS_FRAME.format(instructions=extra_system.strip())
-            if extra_system and extra_system.strip()
-            else ""
-        )
         preset = PRESETS[mode]
         # The self-deciding "auto" agent and the manual "search" override both
         # carry the ReAct scaffolding + web_search: the model itself settles
@@ -327,7 +318,6 @@ class LoopController:
         else:
             base_prompt = SYSTEM_PROMPT_NATIVE if native else SYSTEM_PROMPT
         system = base_prompt.replace("{date}", date.today().strftime("%A, %B %d, %Y"))
-        system += instruction_block
         # Manual "search" override = the user explicitly asked to look it up, so
         # search at least once before answering even if the model thinks it knows.
         if mode == "search":

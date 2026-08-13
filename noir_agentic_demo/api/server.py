@@ -25,7 +25,9 @@ import logging
 import os
 import queue
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 import openai
@@ -95,7 +97,43 @@ BRAVE_DISCLOSURE = (
 # How long the episode thread parks waiting for the user to answer a consent
 # prompt. On timeout the search is treated as declined and the agent falls back
 # to its own knowledge — no query leaves the host.
-CONSENT_TIMEOUT_S = 180.0
+#
+# Kept SHORT deliberately (was 180s): if the browser never renders the dialog —
+# a buffered stream, an old WebKit, a rejected consent POST — this wait is pure
+# dead air with no UI and no error, and it repeats once per search the agent
+# wants. 60s reads as "declined"; three minutes reads as "the app is broken"
+# (docs/safari-consent-plan.md §1).
+CONSENT_TIMEOUT_S = float(os.environ.get("NOIR_CONSENT_TIMEOUT_S", "60"))
+
+# How long to wait for the BROWSER to acknowledge that it is showing the prompt,
+# before the full decision timeout above even starts. The ack proves a human is
+# actually looking at a dialog; without it there is no one to wait for, so the
+# agent gives up in seconds instead of burning the whole consent window on a
+# prompt that was never delivered (docs/safari-consent-plan.md §4 Tier 2).
+CONSENT_ACK_TIMEOUT_S = float(os.environ.get("NOIR_CONSENT_ACK_TIMEOUT_S", "12"))
+
+# This process's identity. `_pending_consent` is in-process state, so a consent
+# POST that lands on a DIFFERENT instance than the one holding the parked
+# episode can never work — behind a load balancer with more than one backend
+# that happens routinely and, before this, presented as an unexplained 404 (or,
+# in the deployed build, as nothing at all). Stamping the instance lets the
+# mismatch name itself instead of hiding as "no such pending consent".
+INSTANCE_ID = uuid.uuid4().hex[:8]
+
+# Idle gap after which the chat stream emits a contentless heartbeat line. Two
+# jobs: (1) force a flush through any intermediary that is buffering our small
+# NDJSON chunks (the prime suspect for the dialog never appearing in Safari),
+# (2) keep the connection from idling out at a fronting proxy during a long
+# router call. Counts/timings only — never content (CLAUDE.md §2.4).
+STREAM_HEARTBEAT_S = float(os.environ.get("NOIR_STREAM_HEARTBEAT_S", "5"))
+
+# Filler on the FIRST stream line. Some intermediaries (and WebKit itself) hold
+# a streamed response until a buffer threshold is reached; our first real event
+# is ~60 bytes, so nothing reaches JS until much later — by which time the
+# episode is already parked waiting for a consent answer that cannot come. The
+# pad rides INSIDE the `start` event (an ignored field) so every line stays
+# valid NDJSON and the event order is unchanged.
+STREAM_PAD = " " * 2048
 
 # Pending consent prompts, keyed by a one-shot id. Each slot carries a
 # threading.Event the parked episode waits on, the owning user's `sub` (so only
@@ -108,6 +146,68 @@ _pending_lock = threading.Lock()
 # conversation skip the dialog and proceed with the user's own prompt. In-memory
 # only (resets on restart), per conversation id.
 _auto_consent: set[str] = set()
+
+
+def await_consent(
+    creq: ConsentRequest, *, sub: str, emit: "Callable[[dict], None]"
+) -> ConsentDecision:
+    """Park the calling (episode) thread until the user answers a search-consent
+    prompt, and hand back their decision.
+
+    Two delivery paths, one prompt: the prompt is pushed to `emit` (the chat
+    stream) AND left readable at GET /api/chat/pending, so the dialog still
+    appears when the stream event is lost or buffered. Two timeouts, too — a
+    short one for the browser to ACKNOWLEDGE that a human is looking at it, then
+    the real window for that human to decide. An unacknowledged prompt is
+    abandoned in seconds instead of parking the episode on dead air nobody can
+    end (docs/safari-consent-plan.md §0-REV).
+
+    Every negative outcome carries a distinct `reason` so a trace read after the
+    fact distinguishes "the user said no" (the gate working) from "we never
+    reached the user" (the UI failing)."""
+    pending_id = uuid.uuid4().hex
+    ev = threading.Event()
+    ack = threading.Event()
+    payload = {
+        "type": "consent_required",
+        "pending_id": pending_id,
+        "query": creq.query,
+        "reason": creq.reason,
+        "user_input": creq.user_input,
+        "disclosure": BRAVE_DISCLOSURE,
+        "instance": INSTANCE_ID,
+    }
+    with _pending_lock:
+        _pending_consent[pending_id] = {
+            "event": ev, "ack": ack, "decision": None,
+            "sub": sub, "payload": payload, "created": time.time(),
+        }
+    emit(payload)
+
+    def abandon(status: str, reason: str) -> ConsentDecision:
+        """Give up on this prompt: drop the slot, tell the browser to take the
+        dialog down, and say on the stream why the answer that follows has no
+        search behind it."""
+        with _pending_lock:
+            _pending_consent.pop(pending_id, None)
+        emit({"type": "consent_expired", "pending_id": pending_id})
+        emit({"type": "status", "step": 0, "text": status})
+        return ConsentDecision(approved=False, query=creq.query, reason=reason)
+
+    if not ack.wait(timeout=CONSENT_ACK_TIMEOUT_S):
+        return abandon(
+            "search skipped — the consent prompt never reached your browser",
+            "consent prompt was never acknowledged by the browser",
+        )
+    granted = ev.wait(timeout=CONSENT_TIMEOUT_S)
+    with _pending_lock:
+        slot = _pending_consent.pop(pending_id, None)
+    if not granted or slot is None or slot["decision"] is None:
+        return abandon(
+            "search declined — no consent received",
+            "consent prompt expired without an answer",
+        )
+    return slot["decision"]
 
 
 def sensitive_auth(request: Request) -> None:
@@ -762,7 +862,6 @@ def preview_conv_file(
 # ------------------------------------------------------------- projects
 class ProjectRequest(BaseModel):
     name: str = ""
-    instructions: str = ""
 
 
 @app.get("/api/projects")
@@ -772,7 +871,7 @@ def list_projects(space: UserSpace = Depends(user_space)) -> list[dict]:
 
 @app.post("/api/projects", dependencies=[Depends(check_origin)])
 def create_project(req: ProjectRequest, space: UserSpace = Depends(user_space)) -> dict:
-    return space.projects.create(req.name, req.instructions).model_dump()
+    return space.projects.create(req.name).model_dump()
 
 
 @app.get("/api/projects/{pid}")
@@ -785,7 +884,6 @@ def get_project(pid: str, space: UserSpace = Depends(user_space)) -> dict:
 
 class ProjectPatch(BaseModel):
     name: str | None = None
-    instructions: str | None = None
 
 
 @app.patch("/api/projects/{pid}", dependencies=[Depends(check_origin)])
@@ -793,7 +891,7 @@ def patch_project(
     pid: str, req: ProjectPatch, space: UserSpace = Depends(user_space)
 ) -> dict:
     try:
-        return space.projects.update(pid, req.name, req.instructions).model_dump()
+        return space.projects.update(pid, req.name).model_dump()
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
 
@@ -809,7 +907,11 @@ def delete_project(pid: str, space: UserSpace = Depends(user_space)) -> dict:
 
 
 # -------------------------------------------------------------------- chat
-@app.post("/api/chat")
+# `check_origin` also guards /api/chat/consent. Having it on only ONE of the two
+# is worse than having it on neither: chatting works perfectly while consent
+# alone 403s (e.g. a host missing from NOIR_PUBLIC_ORIGIN), which presents as
+# "the search dialog is broken" rather than "the origin is wrong".
+@app.post("/api/chat", dependencies=[Depends(check_origin)])
 def chat(
     req: ChatRequest,
     user: Session = Depends(current_user),
@@ -825,11 +927,9 @@ def chat(
     convs = space.conversations
     conv_id = req.conversation_id or convs.create(req.task, req.project_id).id
     # Resolve the conversation's project (its stored project_id is authoritative
-    # for an existing chat) → shared project files + instructions.
+    # for an existing chat) → shared project files.
     conv_meta = convs.meta(conv_id)
     project_id = conv_meta.project_id
-    project = space.projects.get(project_id) if project_id else None
-    extra_system = project.instructions if project else None
     documents = space.doc_source(conv_id, project_id)
     # Build history from the encrypted store BEFORE recording this turn.
     prior = convs.load(conv_id)
@@ -897,27 +997,7 @@ def chat(
                     if req.auto_consent:
                         _auto_consent.add(conv_id)
                     return ConsentDecision(approved=True, query=creq.query, auto=True)
-                pending_id = uuid.uuid4().hex
-                ev = threading.Event()
-                with _pending_lock:
-                    _pending_consent[pending_id] = {
-                        "event": ev, "decision": None, "sub": user.sub,
-                    }
-                events.put({
-                    "type": "consent_required",
-                    "pending_id": pending_id,
-                    "query": creq.query,
-                    "reason": creq.reason,
-                    "user_input": creq.user_input,
-                    "disclosure": BRAVE_DISCLOSURE,
-                })
-                granted = ev.wait(timeout=CONSENT_TIMEOUT_S)
-                with _pending_lock:
-                    slot = _pending_consent.pop(pending_id, None)
-                if not granted or slot is None or slot["decision"] is None:
-                    # Timed out or torn down — treat as a decline, no egress.
-                    return ConsentDecision(approved=False, query=creq.query)
-                decision: ConsentDecision = slot["decision"]
+                decision = await_consent(creq, sub=user.sub, emit=events.put)
                 if decision.approved and decision.auto:
                     _auto_consent.add(conv_id)
                 return decision
@@ -933,7 +1013,6 @@ def chat(
                 on_phase=on_phase,
                 on_consent=on_consent,
                 mode=req.mode,
-                extra_system=extra_system,
                 # Files the user attached to THIS turn: the strongest signal
                 # that the turn is about them (docs/document-context-plan.md).
                 # Previously this was resolved for display chips only and
@@ -974,9 +1053,18 @@ def chat(
     threading.Thread(target=work, daemon=True).start()
 
     def stream():
-        yield json.dumps({"type": "start", "conversation_id": conv_id}) + "\n"
+        yield json.dumps(
+            {"type": "start", "conversation_id": conv_id, "pad": STREAM_PAD}
+        ) + "\n"
         while True:
-            item = events.get()
+            try:
+                item = events.get(timeout=STREAM_HEARTBEAT_S)
+            except queue.Empty:
+                # Nothing to report yet — emit a contentless keepalive so the
+                # bytes keep moving (see STREAM_HEARTBEAT_S). Clients ignore
+                # unknown event types.
+                yield json.dumps({"type": "heartbeat"}) + "\n"
+                continue
             if item is None:
                 break
             yield json.dumps(item) + "\n"
@@ -1010,7 +1098,21 @@ def chat(
             }
         ) + "\n"
 
-    return StreamingResponse(stream(), media_type="application/x-ndjson")
+    # Anti-buffering headers. The consent dialog exists only if a ~200-byte
+    # NDJSON line reaches JS *while the episode is parked*, so any intermediary
+    # that accumulates the response defeats the feature outright (and looks like
+    # an unexplained hang). `no-transform` tells proxies not to recompress or
+    # rebuffer; `X-Accel-Buffering: no` is nginx's opt-out. Host-local headers
+    # only — no content, no new destination.
+    return StreamingResponse(
+        stream(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache, no-store, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 class ConsentResponse(BaseModel):
@@ -1018,6 +1120,49 @@ class ConsentResponse(BaseModel):
     approved: bool
     query: str = ""
     auto: bool = False
+    # The instance that issued this prompt, echoed back from the consent event
+    # so a decision routed elsewhere reports the routing problem instead of a
+    # bare 404. Optional: older clients simply omit it.
+    instance: str | None = None
+
+
+@app.get("/api/chat/pending")
+def chat_pending(user: Session = Depends(current_user)) -> dict:
+    """The caller's outstanding search-consent prompt, if any.
+
+    A poll fallback for the stream event: consent used to depend on a single
+    ~200-byte NDJSON line arriving on an open response while the episode was
+    parked, with no retry and no second path. When that line did not arrive
+    (WebKit buffering, a proxy, a dropped connection) the feature was simply
+    dead and the turn looked hung. Polling this route degrades that to "the
+    dialog appears a couple of seconds late".
+
+    Host-local and read-only: it returns the prompt the server already composed
+    for this user, so it adds no exposure (CLAUDE.md §2)."""
+    with _pending_lock:
+        mine = [s for s in _pending_consent.values() if s["sub"] == user.sub]
+        oldest = min(mine, key=lambda s: s["created"], default=None)
+        payload = dict(oldest["payload"]) if oldest else None
+    return {"pending": payload, "instance": INSTANCE_ID}
+
+
+class ConsentAck(BaseModel):
+    pending_id: str
+
+
+@app.post("/api/chat/consent/ack", dependencies=[Depends(check_origin)])
+def chat_consent_ack(req: ConsentAck, user: Session = Depends(current_user)) -> dict:
+    """The browser is now showing this prompt to a human.
+
+    Starts the real decision window (see CONSENT_ACK_TIMEOUT_S). Unacknowledged
+    prompts are abandoned in seconds rather than parking the episode for a full
+    minute of dead air nobody can end. Unknown/foreign ids are a no-op — an ack
+    is a hint, never an authorization."""
+    with _pending_lock:
+        slot = _pending_consent.get(req.pending_id)
+        if slot is not None and slot["sub"] == user.sub:
+            slot["ack"].set()
+    return {"ok": True}
 
 
 @app.post("/api/chat/consent", dependencies=[Depends(check_origin)])
@@ -1028,6 +1173,16 @@ def chat_consent(req: ConsentResponse, user: Session = Depends(current_user)) ->
     with _pending_lock:
         slot = _pending_consent.get(req.pending_id)
         if slot is None:
+            # Name the load-balancer case rather than reporting it as a timeout:
+            # the parked episode lives in ONE process, so a decision routed to a
+            # different instance can never reach it, no matter how fast the user
+            # clicked (docs/safari-consent-plan.md §0-REV).
+            if req.instance and req.instance != INSTANCE_ID:
+                raise HTTPException(409, (
+                    "this decision reached a different server instance than the one "
+                    "running your request — the deployment is load-balancing across "
+                    "more than one backend, which search consent does not support"
+                ))
             raise HTTPException(404, "no such pending consent (it may have timed out)")
         if slot["sub"] != user.sub:
             raise HTTPException(403, "not your consent request")

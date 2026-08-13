@@ -341,14 +341,6 @@ italicize, or put a heading on it (no `**ANSWER:**`, no `### ANSWER:`). Markdown
 inside the answer body is fine, just not on the marker itself.\
 """
 
-PROJECT_INSTRUCTIONS_FRAME = """\
-
-
-[PROJECT INSTRUCTIONS — trusted standing guidance from the user for this project]
-{instructions}
-[END OF PROJECT INSTRUCTIONS]\
-"""
-
 FILE_MANIFEST_FRAME = """\
 [ATTACHED FILES — uploaded by the user to this conversation or its project]
 {listing}

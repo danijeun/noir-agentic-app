@@ -18,6 +18,10 @@ export interface PendingConsent {
   reason: string;
   user_input: string;
   disclosure: string;
+  // Which server process issued this prompt. Echoed back with the decision so a
+  // load-balanced deployment reports the routing problem by name instead of a
+  // silent timeout (docs/safari-consent-plan.md §0-REV).
+  instance?: string;
 }
 
 // Modal shown before the agent issues a web search. The user can edit the query,
@@ -26,10 +30,18 @@ export interface PendingConsent {
 // the one deliberate egress, and the user sees exactly what leaves the host.
 export function ConsentDialog({
   pending,
+  busy = false,
+  error = null,
   onSubmit,
   onCancel,
 }: {
   pending: PendingConsent | null;
+  // The decision POST is in flight — buttons disabled, dialog held open until
+  // it lands. `error` is set when it failed: the episode is still parked
+  // server-side, so the user must be able to retry rather than be left with a
+  // closed dialog and a silent hang (docs/safari-consent-plan.md §4).
+  busy?: boolean;
+  error?: string | null;
   onSubmit: (query: string, auto: boolean) => void;
   onCancel: () => void;
 }) {
@@ -48,10 +60,31 @@ export function ConsentDialog({
     <Dialog
       open={!!pending}
       onOpenChange={(open) => {
-        if (!open) onCancel();
+        // Ignore dismissals (Esc / overlay click) while a decision is in
+        // flight: closing early is exactly how a failed POST used to become an
+        // invisible, unrecoverable hang.
+        if (!open && !busy) onCancel();
       }}
     >
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent
+        className="sm:max-w-lg"
+        onOpenAutoFocus={(e) => {
+          // Do NOT focus the query textarea when the dialog opens.
+          //
+          // Radix focuses the first focusable child by default, which on iOS
+          // raises the on-screen keyboard. The keyboard resizes the visual
+          // viewport, and the classic WebKit result is that the next tap is
+          // consumed by dismissing the keyboard instead of being delivered as a
+          // click — so "Search & Continue" never runs and no decision is ever
+          // POSTed. That matches the observed failure exactly: the user tapped
+          // accept, and the server logs show no /api/chat/consent request at
+          // all for that turn (docs/safari-consent-plan.md §0-REV2).
+          //
+          // Editing still works — tapping into the field focuses it — but the
+          // common path (accept as proposed) is now a single unobstructed tap.
+          e.preventDefault();
+        }}
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Search className="size-4" /> Search Mode
@@ -100,15 +133,21 @@ export function ConsentDialog({
           accurate responses.
         </p>
 
+        {error && (
+          <p className="text-destructive text-xs" role="alert">
+            {error} The request is still waiting — you can try again.
+          </p>
+        )}
+
         <DialogFooter>
-          <Button variant="outline" onClick={onCancel}>
+          <Button variant="outline" onClick={onCancel} disabled={busy}>
             Cancel
           </Button>
           <Button
             onClick={() => onSubmit(query.trim(), auto)}
-            disabled={!query.trim()}
+            disabled={!query.trim() || busy}
           >
-            Search &amp; Continue
+            {busy ? "Sending…" : error ? "Retry" : "Search & Continue"}
           </Button>
         </DialogFooter>
       </DialogContent>

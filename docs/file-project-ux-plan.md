@@ -100,11 +100,24 @@ Key principles:
 ## Status — P1 + P2 SHIPPED (2026-06-30)
 
 Implemented (frontend only, zero backend / egress change; web typecheck + `vite build` green):
-- **`ChatFilesBar.tsx`** — always-visible "Files in this chat" strip at the top of an open
-  chat; expands the inline `FileManager` (conversation scope). Composer `+` and drag-and-drop
-  (the composer already had `AttachmentDropzone`) feed the same store and show up here.
-- **`ProjectOverview.tsx`** — first-class project page in the main pane (name, editable
-  instructions, project-files drop zone, "Chats in this project" list, New chat, delete).
+- ~~**`ChatFilesBar.tsx`** — always-visible "Files in this chat" strip at the top of an open
+  chat; expands the inline `FileManager` (conversation scope).~~ **REVERTED / DELETED
+  2026-08-12** — the strip duplicated what the per-turn `MessageFileChips` already show when
+  you scroll the history, and because it listed only *conversation*-scoped files it read as
+  "the files this chat can see", hiding the fact that **project** files also apply. Removing it
+  makes the two scopes unambiguous: chat files live on their turn, project files live on the
+  project page. Composer `+` and the thread-level `AttachmentDropzone` still feed the same
+  store (upload is unaffected); the only capability lost is *removing* a conversation-scoped
+  file from the UI (the `DELETE` endpoint remains).
+- **`ProjectOverview.tsx`** — first-class project page in the main pane (name,
+  ~~editable instructions,~~ project-files drop zone, "Chats in this project" list, New
+  chat, delete). **Instructions REMOVED 2026-08-12** — the standing-guidance box was
+  unnecessary in practice, so the whole vertical slice went: the textarea + `PATCH`,
+  `Project.instructions`, `ProjectMeta.instructions` / `INSTRUCTIONS_MAX`, the
+  `extra_system` parameter through `Runner`/`LoopController`, and
+  `PROJECT_INSTRUCTIONS_FRAME`. A project is now purely a name + shared files + its chats.
+  Old encrypted project metadata still carrying an `instructions` key loads fine (Pydantic
+  ignores unknown keys) and drops it on the next write.
 - **`App.tsx`** — `mainView` state ("chat" | "project"); selecting a project shows the
   overview, opening/starting a chat shows the thread. Removed the header gear + "Conversation
   files" dialog icons; kept `BackupControls`.

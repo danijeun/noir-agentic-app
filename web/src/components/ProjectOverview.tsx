@@ -6,20 +6,17 @@ import { FileManager } from "./FileManager";
 
 // First-class project page, shown in the main pane when a project is selected
 // and no chat is open (ChatGPT-style). Replaces the old gear/settings dialog:
-// the project's instructions, shared files, and its chats all live here as
-// visible content rather than behind a settings icon. Everything host-local and
-// encrypted at rest; nothing here adds egress.
+// the project's shared files and its chats live here as visible content rather
+// than behind a settings icon. Everything host-local and encrypted at rest;
+// nothing here adds egress.
 export const ProjectOverview: FC<{
   projectId: string;
   refreshKey?: number;
   onOpenChat: (id: string) => void;
   onNewChat: () => void;
   onDeleted: () => void;
-  onChanged?: () => void;
-}> = ({ projectId, refreshKey, onOpenChat, onNewChat, onDeleted, onChanged }) => {
+}> = ({ projectId, refreshKey, onOpenChat, onNewChat, onDeleted }) => {
   const [project, setProject] = useState<Project | null>(null);
-  const [instructions, setInstructions] = useState("");
-  const [saved, setSaved] = useState(true);
   const [chats, setChats] = useState<ConversationMeta[]>([]);
 
   const load = useCallback(async () => {
@@ -28,20 +25,12 @@ export const ProjectOverview: FC<{
       api.listConversations(projectId),
     ]);
     setProject(p);
-    setInstructions(p.instructions);
-    setSaved(true);
     setChats(convs);
   }, [projectId]);
 
   useEffect(() => {
     void load();
   }, [load, refreshKey]);
-
-  const saveInstructions = async () => {
-    await api.updateProject(projectId, { instructions });
-    setSaved(true);
-    onChanged?.();
-  };
 
   const remove = async () => {
     await api.deleteProject(projectId);
@@ -59,8 +48,8 @@ export const ProjectOverview: FC<{
             {project?.name ?? "Project"}
           </h1>
           <p className="text-muted-foreground text-xs">
-            Files and instructions here apply to every chat in this project.
-            Host-local, encrypted at rest.
+            Files here apply to every chat in this project. Host-local,
+            encrypted at rest.
           </p>
         </div>
         <button
@@ -70,30 +59,6 @@ export const ProjectOverview: FC<{
           <MessageSquarePlus className="size-4" /> New chat
         </button>
       </div>
-
-      {/* Instructions */}
-      <section className="mb-6">
-        <h2 className="mb-1.5 text-sm font-medium">Instructions</h2>
-        <textarea
-          value={instructions}
-          onChange={(e) => {
-            setInstructions(e.target.value);
-            setSaved(false);
-          }}
-          rows={4}
-          placeholder="Standing guidance for this project (tone, format, focus)…"
-          className="border-border/60 focus:border-foreground/30 w-full rounded-lg border bg-background p-3 text-sm outline-none"
-        />
-        <div className="mt-1.5 flex justify-end">
-          <button
-            className="text-foreground/80 hover:text-foreground rounded-md border px-3 py-1 text-xs disabled:opacity-50"
-            disabled={saved}
-            onClick={() => void saveInstructions()}
-          >
-            {saved ? "Saved" : "Save instructions"}
-          </button>
-        </div>
-      </section>
 
       {/* Project files */}
       <section className="mb-6">

@@ -74,7 +74,7 @@ def test_composite_conversation_outranks_project_on_tie(tmp_path):
 
 def test_project_store_crud_and_files(tmp_path):
     ps = ProjectStore(tmp_path / "projects", Fernet.generate_key())
-    p = ps.create("Research", "Always cite sources.")
+    p = ps.create("Research")
     assert ps.get(p.id).name == "Research"
     ps.update(p.id, name="Research v2")
     assert ps.get(p.id).name == "Research v2"

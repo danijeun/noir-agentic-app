@@ -146,7 +146,9 @@ class SearchTool:
         ))
         final = (decision.query or proposed).strip()
         if not decision.approved or not final:
-            return self._deny("search declined by the user", declined=True)
+            return self._deny(
+                decision.reason or "search declined by the user", declined=True
+            )
         # The user may have edited a secret into the box — re-scan the final text.
         if _scan_sensitive(final):
             return self._deny("query contains sensitive content")
