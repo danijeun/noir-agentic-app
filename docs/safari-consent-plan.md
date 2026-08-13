@@ -8,6 +8,63 @@ by itself tell us WHICH hypothesis was true, so §3 Step 0/1 is still worth runn
 
 ---
 
+## 0-REV2. THE SERVER LOGS SETTLED IT — 2026-08-13, deployed
+
+Got SSH access (user is **`oppyai`**, not `ubuntu`) and ran the decisive check from §0-REV.
+
+**No `POST /api/chat/consent` ever reached the server for the failing turns.** The last
+consent request in the container's whole log is `2026-08-11T17:41:46` (a 200). The phone's
+turns are `2026-08-12T21:14:25` and `2026-08-13T04:07:43`; the only later consent lines are
+my own two probes at `04:28` (401/403). Every one of the 14 historical consent POSTs
+returned **200 OK** — the endpoint has never once failed.
+
+That eliminates the rest of the field:
+
+- **Multi-instance / load balancing: RULED OUT.** `docker ps` shows exactly one app
+  container, `Up 36 hours` — no second backend, and no restart during the test window.
+  (The 409 instance guard stays as cheap insurance; it is not what bit us.)
+- **401/403/404 on the decision: RULED OUT.** A rejected request would still be logged.
+  Nothing was.
+- **The dialog rendering, the stream delivery, the origin config: RULED OUT** (§0-REV).
+
+So the tap on "Search & Continue" **never produced an HTTP request at all**. The remaining
+explanation is client-side, before `fetch`: the click handler did not run. The best
+candidate — and now the leading hypothesis — is the classic iOS one: Radix auto-focuses the
+first focusable child when the dialog opens, which on iOS is the query **textarea**, which
+raises the on-screen keyboard. The keyboard resizes the visual viewport, and WebKit
+commonly consumes the next tap dismissing the keyboard instead of delivering it as a click.
+The user sees a dialog that "accepted" nothing, and 180 s later an answer with no search.
+
+**Fixed:** `onOpenAutoFocus` is now prevented on the consent dialog, so it opens with no
+field focused and no keyboard — accepting as proposed is a single unobstructed tap.
+Editing still works by tapping into the field.
+
+Note this is a hypothesis fitted to hard evidence (no request was sent), not a reproduced
+failure — I cannot drive a real iPhone from here. If the next phone test still shows a tap
+that does nothing, the fix to try after this one is `onPointerDown` handlers on the two
+buttons, and the way to confirm it is Web Inspector over USB from a Mac.
+
+### Deployed 2026-08-13 ~04:55 UTC
+
+Commit `75ef018` pushed to `fix/answer-quality-gate-and-fusion`, shipped to the box and
+verified live at `https://agent-chat.oppyai.com`:
+
+| Check | Result |
+|---|---|
+| `GET /api/chat/pending` | **401** (route exists; was 404 on the old build) |
+| `POST /api/chat/consent/ack` | **401** (route exists) |
+| `POST /api/chat` with a foreign origin | **403** (new origin guard live) |
+| `GET /` | 200, container `Up`, clean startup |
+
+**Deploy procedure for this box** (there is no git checkout on it — deploys are file
+copies): back up to `.deploy-bak-<ts>`, then `git archive HEAD | ssh … tar -x` into
+`/home/oppyai/noir`, then
+`docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build`.
+`.env`, `auth_store/` and `conversations_store/` live only on the box — never overwrite
+them. Rollback: restore from the `.deploy-bak-<ts>` named in `.last-deploy-bak`.
+
+---
+
 ## 0-REV. REVISED DIAGNOSIS — 2026-08-13 (read this first; it supersedes §0–§2)
 
 **The premise changed.** First-hand iPhone/Safari retest at `https://agent-chat.oppyai.com`:
