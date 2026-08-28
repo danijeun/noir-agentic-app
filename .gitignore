@@ -12,3 +12,6 @@ web/tsconfig.tsbuildinfo
 
 # pristine screenshot captures (annotate_ui.py redraws from these locally)
 docs/images/raw/
+
+# intermediate LaTeX build output
+docs/build/

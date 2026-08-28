@@ -29,8 +29,13 @@ header-includes:
   - \allsectionsfont{\sffamily}
   - \usepackage{booktabs}
   - \usepackage{float}
-  - \floatplacement{figure}{H}
+  - \floatplacement{figure}{!ht}
   - \usepackage[export]{adjustbox}
+  - \usepackage{titlesec}
+  - \titlespacing*{\section}{0pt}{12pt plus 2pt minus 2pt}{6pt}
+  - \titlespacing*{\subsection}{0pt}{9pt plus 2pt minus 2pt}{4pt}
+  - \setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+  - \setlength{\intextsep}{10pt plus 2pt minus 2pt}
   - \usepackage{etoolbox}
   - \usepackage{titling}
   - \pretitle{\begin{center}\vspace*{\fill}\begin{minipage}{0.78\textwidth}\centering\LARGE\sffamily\bfseries}
@@ -231,7 +236,7 @@ The application is served by the local bridge described in the preceding section
 
 An unauthenticated visit lands directly on the sign in screen; there is no separate landing page. Enter an email address and a password and choose **Create an account**, or use **Sign in with Google** where the deployment has been configured for it. The email address is an identifier for the local account store and nothing more: no message is ever sent to it, and account creation therefore shows the verification token on screen rather than mailing it. If a password is forgotten, **Reset it** issues a reset token the same way.
 
-![The sign in screen. Accounts are local to this host, and the address shown is never emailed.](images/ui-01-auth.png){width=62%}
+![The sign in screen. Accounts are local to this host, and the address shown is never emailed.](images/ui-01-auth.png){width=34%}
 
 ## The main screen
 
@@ -251,7 +256,7 @@ There is deliberately no mode selector here. Earlier designs asked the user to c
 
 A web search is the only moment the application sends anything to a third party, so it is also the only moment it stops to ask. When the agent judges that a question needs live information, it pauses and shows the consent dialog before any packet leaves the host.
 
-![The consent dialog. The query shown is exactly what will be sent, and it can be edited before approving.](images/ui-04-consent-dialog.png){width=72%}
+![The consent dialog. The query shown is exactly what will be sent, and it can be edited before approving.](images/ui-04-consent-dialog.png){width=69%}
 
 Three things in this dialog are worth reading rather than skipping. The text at the top names the destination and its retention policy. The box labelled **Based on your message** shows the question that prompted the search. The **Search Query** field shows the minimized query itself, which is what will actually be transmitted: the topic, stripped of the surrounding context. That field is editable, so a query can be narrowed or reworded before approving it. **Search & Continue** sends it; **Cancel** abandons the search, and the agent then answers from what it already knows or explains that it cannot.
 
@@ -261,7 +266,7 @@ Approving every search individually becomes tiresome during sustained research. 
 
 Above each answer is a collapsed **Thought for** disclosure. Expanding it shows the reasoning the model produced on the way to the answer, including why it decided a search was or was not necessary. It is collapsed by default because it is usually long, and it is available at all because a system that asks users to trust its judgement about egress should show its work.
 
-![The reasoning disclosure expanded above a completed answer.](images/ui-05-thinking-panel.png){width=100%}
+![The reasoning disclosure expanded above a completed answer.](images/ui-05-thinking-panel.png){width=74%}
 
 ## Checking what left your machine
 
@@ -275,11 +280,11 @@ This panel is the answer to the question "what did it actually send?", and it is
 
 Attach a file with the **+** button in the composer, or drag it anywhere onto the conversation. Plain text, Markdown, PDF, Word documents, and source files are all accepted. Uploads stay on this host: they are encrypted at rest and are never sent anywhere, and the model sees only the passages relevant to a question.
 
-![A file attached to a chat, shown as a chip above the question that used it.](images/ui-07-file-upload.png){width=100%}
+![A file attached to a chat, shown as a chip above the question that used it.](images/ui-07-file-upload.png){width=61%}
 
 Ask about the document in ordinary language. The answer carries an **Attached-document excerpts used** row listing the passages the answer was built from, so a claim can be traced back to the part of the file it came from.
 
-![A document grounded answer, with the excerpts it drew on listed beneath.](images/ui-08-file-grounding.png){width=100%}
+![A document grounded answer, with the excerpts it drew on listed beneath.](images/ui-08-file-grounding.png){width=74%}
 
 One habit is worth forming: name the file in the question when several are attached. Retrieval selects passages by relevance to the wording of the question, so naming the file is the most reliable way to point it at the right one.
 
@@ -287,21 +292,21 @@ One habit is worth forming: name the file in the question when several are attac
 
 Every conversation appears in the sidebar. New chats start unfiled under **Chats**; **New project** creates a folder that groups related conversations. The three dots beside a chat rename or delete it, and **Search chats** searches across the titles and contents of all of them.
 
-![The sidebar: a project with its chats above, unfiled chats below.](images/ui-09-sidebar.png){width=42%}
+![The sidebar: a project with its chats above, unfiled chats below.](images/ui-09-sidebar.png){width=35%}
 
 Opening a project shows its overview. Files added here are shared by every chat in the project, and the **Instructions** box holds standing guidance that applies to all of them, which is the place for a persistent preference about tone, format, or focus rather than repeating it in each conversation.
 
-![A project overview: shared instructions, shared files, and the chats inside it.](images/ui-10-project-overview.png){width=100%}
+![A project overview: shared instructions, shared files, and the chats inside it.](images/ui-10-project-overview.png){width=62%}
 
 ## Your account and your data
 
 The account controls sit at the foot of the sidebar. The account dialog changes a password or deletes the account outright, which erases the credentials along with every encrypted conversation and document belonging to it on this host.
 
-![The account dialog.](images/ui-11-account.png){width=52%}
+![The account dialog.](images/ui-11-account.png){width=55%}
 
 Beside the wordmark at the top of the sidebar are export and import controls. Export writes the current conversation to a file; import restores one. Because conversations are encrypted with a key held on this host, an export is the only copy that survives a change of that key, and it is the mechanism for moving a conversation between installations.
 
-![Export and import, in the sidebar header.](images/ui-12-backup.png){width=32%}
+![Export and import, in the sidebar header.](images/ui-12-backup.png){width=50%}
 
 ## If something goes wrong
 
@@ -319,8 +324,6 @@ Most confusion has one of a handful of causes.
 Two behaviours are worth recognising as correct rather than broken. A refusal to send a search query that contains personal detail is the sensitivity gate doing its job, and rewording the question without the identifying part is the remedy. A pause before a search is the consent gate, not a hang.
 
 Everything visible in this section traces back to the obligation stated at the start of this report. The consent dialog is the egress gate made visible, the gate panel is its audit trail, the excerpt list is the evidence behind a grounded answer, and the export control exists because data that cannot be taken elsewhere is not truly the user's. The interface is not a layer on top of the privacy argument; it is where the argument becomes something a person can check.
-
-\newpage
 
 # Threat Model and Limitations
 

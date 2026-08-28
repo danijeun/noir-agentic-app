@@ -253,7 +253,16 @@ def capture(base: str, only: int | None, headed: bool) -> None:
             name.fill("Energy research")
             page.keyboard.press("Enter")
         page.wait_for_timeout(1500)
+        # The sidebar is full-height, so at the standard 900px viewport its
+        # content occupies the top third and the rest is empty — which in the
+        # report renders as a figure nearly a full page tall, mostly of nothing.
+        # Shooting it in a shorter window is honest (it is what a short window
+        # looks like) and keeps the figure proportionate.
+        page.set_viewport_size({"width": VIEWPORT["width"], "height": 470})
+        page.wait_for_timeout(600)
         s.shot(9, "ui-09-sidebar", page.locator("aside").first)
+        page.set_viewport_size(VIEWPORT)
+        page.wait_for_timeout(600)
         s.shot(10, "ui-10-project-overview")
 
         # --- 12-13: account and backup ---------------------------------------

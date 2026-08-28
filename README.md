@@ -93,6 +93,7 @@ The technical report's "Using the Application" section is illustrated with scrip
 screenshots. Re-run these after any UI change, or the figures go stale:
 ```bash
 ~/.venvs/noir-demo/bin/python scripts/capture_ui.py   # offline: stub backend, temp stores
-~/.venvs/noir-demo/bin/python scripts/annotate_ui.py  # numbered call-outs, print sizing
-./docs/build_report.sh                                # pandoc + xelatex -> PDF
+~/.venvs/noir-demo/bin/python scripts/annotate_ui.py  # call-outs, trim, print sizing
+python3 scripts/figure_widths.py docs/technical-report.md  # size figures by height
+./docs/build_report.sh                                # pandoc -> style_tables.py -> xelatex
 ```

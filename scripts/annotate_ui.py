@@ -73,6 +73,45 @@ def annotate(path: Path, boxes: list[dict]) -> None:
     img.save(path)
 
 
+def trim(img: Image.Image) -> Image.Image:
+    """Remove flat single-colour margins from the edges.
+
+    Only rows and columns that are entirely one colour are removed, and only
+    from the outside in, so no interface element can be clipped — the worst case
+    is that nothing is trimmed. Screenshots of a dark UI carry wide bands of
+    uniform background that translate directly into wasted page height."""
+    px = img.convert("RGB")
+    w, h = px.size
+    data = px.load()
+
+    def row_flat(y: int) -> bool:
+        first = data[0, y]
+        return all(data[x, y] == first for x in range(1, w, 2))
+
+    def col_flat(x: int) -> bool:
+        first = data[x, 0]
+        return all(data[x, y] == first for y in range(1, h, 2))
+
+    top = 0
+    while top < h - 1 and row_flat(top):
+        top += 1
+    bottom = h - 1
+    while bottom > top and row_flat(bottom):
+        bottom -= 1
+    left = 0
+    while left < w - 1 and col_flat(left):
+        left += 1
+    right = w - 1
+    while right > left and col_flat(right):
+        right -= 1
+
+    # Leave a small margin so the content is not flush against the figure edge.
+    pad = 6
+    box = (max(left - pad, 0), max(top - pad, 0),
+           min(right + pad + 1, w), min(bottom + pad + 1, h))
+    return img.crop(box)
+
+
 def main() -> None:
     manifest = IMAGES / "annotations.json"
     ann = json.loads(manifest.read_text()) if manifest.exists() else {}
@@ -81,7 +120,11 @@ def main() -> None:
     RAW.mkdir(exist_ok=True)
     for png in sorted(IMAGES.glob("*.png")):
         pristine = RAW / png.name
-        if not pristine.exists():
+        # A capture NEWER than its pristine copy is a fresh re-shoot (e.g.
+        # `capture_ui.py --only 9`), so it replaces the stored original. Without
+        # this check, re-annotating would silently restore the stale image and
+        # quietly discard the re-capture.
+        if not pristine.exists() or png.stat().st_mtime > pristine.stat().st_mtime:
             Image.open(png).save(pristine)
         else:
             Image.open(pristine).save(png)
@@ -93,7 +136,9 @@ def main() -> None:
             print(f"  annotated {target.name} ({len(boxes)} call-outs)")
 
     for png in sorted(IMAGES.glob("*.png")):
-        img = Image.open(png)
+        # Trim AFTER annotating: call-out coordinates are in capture pixel space.
+        # A row carrying a call-out border is not flat, so it is never trimmed.
+        img = trim(Image.open(png))
         if img.width > MAX_WIDTH:
             ratio = MAX_WIDTH / img.width
             img = img.resize((MAX_WIDTH, round(img.height * ratio)), Image.LANCZOS)
