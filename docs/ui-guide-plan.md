@@ -1,7 +1,13 @@
-# Plan — "Navigating the Interface" section with figures for the technical report
+# Plan — a "Using the Application" user guide section, with screenshots, for the technical report
 
 Status: proposal, not yet implemented.
 Target document: `docs/technical-report.md` → `docs/technical-report.pdf`.
+
+**Goal (stated by the user):** a section that teaches a reader how to actually *use* the
+application without running into problems, with pictures so the guide is easy to follow.
+This is a **user guide**, not an architecture chapter about the interface. Where the rest
+of the report explains *why* the system is built as it is, this section explains *what to
+click and what to expect* — and what to do when something looks wrong.
 
 ---
 
@@ -24,15 +30,17 @@ reproducible.
 there is no `docs/images/` directory. This section will be the first illustrated one,
 so it also has to establish the figure conventions.
 
-**The UI being documented.** React 19 + assistant-ui SPA in `web/`, built with Vite and
-served same-origin by the FastAPI bridge:
+**The application being documented.** React 19 + assistant-ui SPA in `web/`, built with
+Vite and served same-origin by the FastAPI bridge:
 
 ```
 (cd web && npm install && npm run build)
 uvicorn noir_agentic_demo.api.server:app --host 127.0.0.1 --port 8000
 ```
 
-Surface inventory taken from `web/src` (labels quoted verbatim from the code):
+Surface inventory taken from `web/src` (labels quoted verbatim from the code), which is
+also the checklist of everything a user can touch and therefore everything the guide
+must cover:
 
 | Area | Source | User-visible affordances |
 | --- | --- | --- |
@@ -51,9 +59,22 @@ Surface inventory taken from `web/src` (labels quoted verbatim from the code):
 **Accuracy trap found during research:** there is **no chat/thinking/search mode picker
 in the composer.** `CLAUDE.md` §8 and older docs describe three modes, but the shipped
 UI is the *self-deciding* agent — the only mode-adjacent control is the auto-search
-consent toggle beside the "+" button. The section must document the UI as built, and a
-sentence should reconcile the two so a reader holding the architecture chapter in mind
-is not confused.
+consent toggle beside the "+" button. A user who has read the architecture chapters will
+go hunting for a mode selector and not find one, so the guide must say plainly: you do
+not choose a mode, the agent decides, and here is the one toggle that governs it.
+
+**Known rough edges worth pre-empting in a troubleshooting subsection** (drawn from the
+project's own history, so these are real, not hypothetical):
+
+- On iOS/Safari, a tap on the consent dialog could be swallowed by the keyboard —
+  users saw "nothing happened" (see `docs/safari-consent-plan.md`).
+- Answers stop generating with no error if the upstream router is having an outage;
+  the symptom is an empty answer rather than a message.
+- Uploading several files at once historically split them across chats, and a large
+  corpus could starve a non-dominant file from retrieval.
+- Attaching a file does not by itself mean every later question is about that file.
+
+Each of these becomes one short "if you see X, do Y" entry.
 
 **Screenshot tooling.** `playwright` is **not** in the default python
 (`/home/jeun/ml-env`) but **is** importable from `~/.venvs/noir-demo` (the project venv,
@@ -65,51 +86,116 @@ capture is available with no new install and no new egress.
 
 ## 2. Design decisions
 
-1. **Placement — new section 6, "Navigating the Interface"**, between *Prompt
-   Architecture* (§5) and *Threat Model and Limitations* (§6, which becomes §7). The
-   report currently walks the reader inward, from zones to components to prompts; the
-   interface is the outermost layer and reads best after the mechanism is understood but
-   before the caveats. Sections after it renumber automatically (`numbersections: true`).
-2. **Narrative, not a manual.** The report's register is expository prose in full
-   sentences. The section should read as a guided tour that repeatedly ties an
-   affordance back to the privacy obligation (the consent dialog *is* the egress gate,
-   the gate panel *is* the audit trail), not as a numbered click-path.
-3. **Figures are captioned and referenced.** Pandoc turns `![Caption](path)` on its own
-   paragraph into a floating LaTeX `figure` with `\caption`. Add
-   `fig-cap-location: bottom` and — because floats in a 14-page report drift badly —
-   `\usepackage{float}` plus `\floatplacement{figure}{H}` in `header-includes` so each
-   figure lands where it is written.
-4. **Screenshots are scripted, never hand-taken.** A committed Playwright script means
+1. **Placement — a new section 6, "Using the Application"**, between *Prompt
+   Architecture* (§5) and *Threat Model and Limitations* (§6, which becomes §7). It sits
+   after the mechanism is explained and before the caveats, and a reader who only wants
+   the guide can jump straight to it from the table of contents. Sections after it
+   renumber automatically (`numbersections: true`). *Alternative if it grows past ~4
+   pages:* move it to an appendix after References, so the architecture argument stays
+   continuous. Decide once the section is drafted.
+2. **Register: a task-oriented walkthrough.** Plain, direct, second person ("click",
+   "you'll see"), short paragraphs, numbered steps where an order genuinely matters.
+   Every subsection answers "how do I do X" rather than "why is X built this way". Where
+   a control exists for a privacy reason, one sentence explains the reason — a user who
+   understands *why* the consent dialog appears will not click through it blindly — but
+   the explanation serves the instruction, not the other way round.
+3. **Structure by task, not by component.** The subsections follow the order a new user
+   meets the app, so it can be read start to finish on first use and dipped into later.
+4. **Figures carry the instructions.** Pictures are the point of this section, so it gets
+   more of them than a normal chapter and they sit next to the step they illustrate.
+   Pandoc turns `![Caption](path)` on its own paragraph into a floating LaTeX `figure`
+   with `\caption`. Add `fig-cap-location: bottom` and — because floats drift badly and a
+   guide's picture must stay with its step — `\usepackage{float}` plus
+   `\floatplacement{figure}{H}` in `header-includes`.
+5. **Captions do work.** In a user guide a caption is not a label. Write "The consent
+   dialog. Review the minimal query, then Allow or Deny" rather than "Consent dialog".
+6. **Call out the exact control.** Where a figure shows a dense screen, annotate the
+   relevant control with a coloured rectangle and a number keyed to the numbered steps in
+   the text. Done in post-processing (ImageMagick `-draw`) from coordinates emitted by
+   the capture script, so annotations survive a re-capture.
+7. **Screenshots are scripted, never hand-taken.** A committed Playwright script means
    the figures can be regenerated after any UI change instead of silently rotting.
-5. **Privacy review of the images themselves.** This is a privacy report; a leaked
+8. **Privacy review of the images themselves.** This is a privacy report; a leaked
    personal email address or real conversation in a figure would be an embarrassing
    contradiction. Capture runs against a **seeded demo account** with a neutral
    identity, and every image gets eyeballed before commit.
 
 ---
 
-## 3. Figure inventory (8 figures, deliberately capped)
+## 3. Section outline
 
-Fourteen pages of prose can carry roughly this many before the document becomes a
-slideshow. Each earns its place by showing something prose cannot.
+Working title: **Using the Application**. Roughly 1,400–1,800 words across these
+subsections, each pairing steps with its figure.
 
-| # | File | Shows | Why it earns a page |
-| --- | --- | --- | --- |
-| 1 | `ui-01-full-window.png` | Whole app: sidebar, thread, composer | The one orientation figure; every later figure is a crop of it |
-| 2 | `ui-02-sidebar-projects.png` | Projects accordion expanded over the unfiled "Chats" list | The hierarchy is the hardest thing to convey in words |
-| 3 | `ui-03-composer.png` | Composer close-up: input, "+", auto-search toggle, send/stop | Anchors the "no mode picker" correction |
-| 4 | `ui-04-consent-dialog.png` | The per-search egress consent modal | **The keystone figure** — the privacy boundary made visible |
-| 5 | `ui-05-thinking-panel.png` | "Thinking" disclosure expanded mid-run | Shows reasoning is surfaced, not hidden |
-| 6 | `ui-06-run-details.png` | "Privacy gate decisions" with an allowed and a DENIED gate + minimal query | The audit trail; pair the capture with a query that trips a gate |
-| 7 | `ui-07-files.png` | Upload chips on a turn + `FilePreviewDialog` open | Local grounding, host-local by construction |
-| 8 | `ui-08-account-backup.png` | Account dialog + export/import controls | Encrypted persistence and data portability |
-
-Optional ninth, only if the section feels thin: the auth screen. It is the least
-interesting surface and is the first cut if page count grows.
+1. **Before you start** — what you need (a browser at `http://127.0.0.1:8000`), and one
+   sentence on what the app is for. *Fig 1.*
+2. **Signing in** — create an account, sign in, Google sign-in, password reset. *Fig 2.*
+3. **The main screen** — the three regions (sidebar, conversation, composer) named once
+   so the rest of the guide can refer to them. *Fig 3, the orientation figure.*
+4. **Asking your first question** — type, send, stop generating; what streaming looks
+   like; note that there is no mode picker. *Fig 4.*
+5. **When the agent wants to search the web** — the consent dialog, what the minimal
+   query is, Allow vs Deny, and the auto-search toggle for turning the prompt off.
+   *Figs 5 and 6.* The most important subsection: it is the one moment the app asks the
+   user to make a privacy decision.
+6. **Watching it think** — expanding the "Thinking" panel. *Fig 7.*
+7. **Checking what left your machine** — the "Privacy gate decisions" panel, reading an
+   allowed vs a DENIED gate. *Fig 8.*
+8. **Working with your own documents** — upload by drag-and-drop or the "+" button, the
+   file chips, "Preview", and how to ask questions about a file. *Figs 9 and 10.*
+9. **Organising with projects and chats** — new project, project files and instructions,
+   moving/renaming chats, "Search chats". *Figs 11 and 12.*
+10. **Your account and your data** — account dialog, change password, export a chat,
+    import a backup, sign out, delete account. *Figs 13 and 14.*
+11. **If something goes wrong** — the troubleshooting table (below). No figure.
 
 ---
 
-## 4. Implementation steps
+## 4. Figure inventory (14 figures)
+
+More than an architecture chapter would carry, because here the pictures *are* the
+instructions. Every figure is tied to a numbered step in the text.
+
+| # | File | Shows | Subsection |
+| --- | --- | --- | --- |
+| 1 | `ui-01-landing.png` | The app as first opened in a browser | Before you start |
+| 2 | `ui-02-auth.png` | Sign-in / create-account screen | Signing in |
+| 3 | `ui-03-full-window.png` | Whole app with the three regions annotated 1–3 | The main screen |
+| 4 | `ui-04-composer.png` | Composer: input, "+", auto-search toggle, send/stop | First question |
+| 5 | `ui-05-consent-dialog.png` | The per-search consent modal, minimal query highlighted | Web search |
+| 6 | `ui-06-autosearch-toggle.png` | The toggle close-up, on and off states side by side | Web search |
+| 7 | `ui-07-thinking-panel.png` | "Thinking" disclosure expanded mid-run | Watching it think |
+| 8 | `ui-08-run-details.png` | "Privacy gate decisions" with an allowed *and* a DENIED gate | What left your machine |
+| 9 | `ui-09-file-upload.png` | Drag-and-drop target / "+" menu mid-upload | Documents |
+| 10 | `ui-10-file-preview.png` | File chips on a turn with `FilePreviewDialog` open | Documents |
+| 11 | `ui-11-sidebar.png` | Projects accordion expanded above the unfiled "Chats" list | Projects |
+| 12 | `ui-12-project-overview.png` | Project files and instructions page | Projects |
+| 13 | `ui-13-account.png` | Account dialog: change password, sign out, delete | Account |
+| 14 | `ui-14-backup.png` | Export current chat / import a backup | Account |
+
+Figures 3, 4, 5 and 8 get numbered annotation boxes; the rest are clean crops.
+
+---
+
+## 5. Troubleshooting table (drafted from real project history)
+
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| Consent dialog closes but nothing happens (iPhone/iPad) | The tap was swallowed before the request was sent | Tap once outside the text field first, then Allow |
+| Answer stops with no text and no error | The upstream router is unreachable or erroring | Retry; if it persists the service is down, not your session |
+| The agent answers from general knowledge instead of searching | It judged the search unnecessary, or you denied consent | Ask explicitly for current/live information, or check the gate panel for a DENIED entry |
+| Uploaded file seems ignored | The question did not read as being about that file | Name the file in your question |
+| Only one of several uploaded files is used | Retrieval favoured the dominant document | Ask about the other file by name |
+| Search never asks permission | Auto-search is on | Toggle it off beside the "+" button |
+| Chats disappeared after a restart | The conversation key changed, so the encrypted store cannot be read | Restore the key, or import a chat you exported earlier |
+
+Each row must be verified against current behaviour before publication — several come
+from bugs that have since been fixed, and a guide that documents a fixed bug is worse
+than one that omits it.
+
+---
+
+## 6. Implementation steps
 
 **Step 1 — capture harness.** Add `scripts/capture_ui.py`, run with
 `~/.venvs/noir-demo/bin/python`. It should:
@@ -118,41 +204,39 @@ interesting surface and is the first cut if page count grows.
   `NOIR_CONV_KEY` / temp store dirs, so nothing touches real conversation data;
 - open Chromium at a fixed **1440×900, `device_scale_factor=2`** (retina crispness at
   A4 print size), light theme pinned;
-- seed a scripted session: create a project, upload a small fixture document, send a
-  prompt that triggers search (for figures 4 and 6) and one that does not;
+- seed a scripted session: register a neutral demo account, create a project, upload a
+  fixture document, send a prompt that triggers search (figures 5 and 8) and one that
+  does not;
 - capture each figure by **element selector** where possible (`locator.screenshot()`),
-  falling back to a clipped viewport shot — element shots stay stable across window
-  resizing;
+  falling back to a clipped viewport shot — element shots stay stable across resizing;
+- **emit an annotation manifest** (`docs/images/annotations.json`) with the bounding box
+  of each control to be called out, read by the post-processing step;
 - write PNGs to `docs/images/`, one file per figure, and print a manifest.
 
-Sensible extras: `--only <n>` to re-shoot a single figure, and a `--headed` flag for
-debugging.
+Extras: `--only <n>` to re-shoot a single figure, `--headed` for debugging.
 
 **Step 2 — deterministic demo data.** A `scripts/fixtures/ui_demo/` folder with a small
-neutral PDF or Markdown file to upload, plus a fixed prompt list in the capture script.
-Deterministic input is what makes figure 6 (an allowed *and* a denied gate in one shot)
+neutral document to upload, plus a fixed prompt list in the capture script.
+Deterministic input is what makes figure 8 (an allowed *and* a denied gate in one shot)
 reproducible rather than lucky.
 
-**Step 3 — image post-processing.** ImageMagick (already used on the NJFA project) to
-trim, cap width at 1600 px, and strip EXIF:
-`magick in.png -strip -resize 1600x> out.png`. Keep PNG — screenshots of text
-compress badly and blur under JPEG. Budget ~200–400 KB per figure; the current PDF is
-70 KB, so expect roughly a 2.5–4 MB PDF and say so up front.
+**Step 3 — image post-processing.** A small script that reads `annotations.json`, draws
+the numbered call-out boxes with ImageMagick, then trims, caps width at 1600 px, and
+strips EXIF (`magick in.png -strip -resize 1600x> out.png`). Keep PNG — screenshots of
+text compress badly and blur under JPEG. Budget ~200–400 KB per figure; with 14 figures
+expect roughly a 4–6 MB PDF, up from the current 70 KB. Flag that to the user before
+committing; if it is too heavy, drop to ~10 figures by merging the close-up pairs.
 
-**Step 4 — write the section.** ~900–1200 words in `docs/technical-report.md` before
-the Threat Model heading, structured as: opening paragraph on what the interface is for
-→ orientation (fig 1) → sidebar and hierarchy (fig 2) → composing a turn and the
-absent mode picker (fig 3) → what happens when the agent wants the web, consent and
-gates (figs 4–6) → documents (fig 7) → account, persistence, portability (fig 8) →
-a short closing paragraph tying every visible control back to §2's obligation.
+**Step 4 — write the section.** Draft the outline in §3 into
+`docs/technical-report.md`, immediately before the Threat Model heading.
 
 **Step 5 — YAML and float discipline.** Add to `header-includes`:
 `\usepackage{float}`, `\floatplacement{figure}{H}`, and
 `\usepackage[export]{adjustbox}` if any figure needs a frame. Add a top-level
 `fig-cap-location: bottom`. Give figures a consistent width by appending
-`{width=90%}` (or `{width=60%}` for the two dialog crops, which are narrow) to each
-image — pandoc honours this attribute syntax and it prevents a 1600 px PNG from blowing
-past the text block.
+`{width=90%}` (or `{width=55%}` for the narrow dialog and toggle crops) to each image —
+pandoc honours this attribute syntax and it prevents a 1600 px PNG from blowing past the
+text block.
 
 **Step 6 — build script.** Commit `docs/build_report.sh`:
 
@@ -167,26 +251,33 @@ pandoc technical-report.md -o technical-report.pdf \
 `--resource-path` is what lets the Markdown use `images/ui-01-...png` while remaining
 buildable from any cwd.
 
-**Step 7 — verify.** Rebuild; then check with `pdfinfo` that the page count grew as
-expected and confirm by eye that (a) no figure floated away from its paragraph, (b) no
-figure overflows the margin, (c) captions are numbered and sequential, (d) the TOC still
-lists the renumbered sections correctly, and (e) **no personal data is visible in any
-image**.
+**Step 7 — verify, including a usability pass.** Rebuild; check with `pdfinfo` that the
+page count grew as expected, then confirm by eye that (a) every figure sits with the step
+it illustrates, (b) nothing overflows the margin, (c) captions are numbered and
+sequential, (d) the TOC lists the renumbered sections, (e) **no personal data is visible
+in any image**, and (f) — the real test — **follow the guide start to finish against the
+running app** and fix every step where the text and the screen disagree. A user guide
+that was never walked through is a guess.
 
 ---
 
-## 5. Risks
+## 7. Risks
 
-- **Figure rot.** Screenshots go stale the moment the UI moves. Mitigated by the
-  committed capture script; note in `README.md` that `scripts/capture_ui.py` should be
-  re-run after UI changes.
-- **Stub-backend artefacts.** Running under `NOIR_BACKEND=stub` may render placeholder
-  answer text that looks odd in a figure. If so, capture against the live router with a
-  benign prompt and scrub — but stub first, since it needs no egress.
-- **Float drift.** Addressed by `[H]` placement, but eight `H` floats in a short section
-  can create underfull pages. If the layout suffers, relax the two least important
-  figures back to `[htbp]`.
-- **Repository weight.** ~3 MB of PNGs. Acceptable; but do not commit the intermediate
-  full-resolution captures, only the processed `docs/images/` set.
-- **Scope creep.** The report is an architecture document. The section documents the
-  interface *as evidence of the architecture* — it must not become a user manual.
+- **Figure rot.** Screenshots go stale the moment the UI moves, and in a step-by-step
+  guide a stale picture actively misleads. Mitigated by the committed capture script;
+  note in `README.md` that `scripts/capture_ui.py` must be re-run after UI changes.
+- **Documenting fixed bugs.** The troubleshooting table is drawn from project history;
+  each row must be re-verified against current behaviour or it will send users chasing
+  problems that no longer exist.
+- **Stub-backend artefacts.** Under `NOIR_BACKEND=stub` the answer text is placeholder
+  and may look odd in a figure meant to show a real interaction. If so, capture against
+  the live router with a benign prompt and scrub — but try stub first, since it needs no
+  egress.
+- **Float drift.** Addressed by `[H]` placement, but fourteen `H` floats will create
+  underfull pages. Expect to hand-tune: let two or three of the least step-critical
+  figures float `[htbp]`.
+- **Repository and PDF weight.** ~5 MB of PNGs. Acceptable for a report meant to be read
+  on screen; if it must be emailed, cut the figure count rather than the resolution.
+- **Register drift.** The surrounding chapters are formal and third-person. The guide is
+  deliberately not, and that contrast is correct — but it needs a one-line preamble
+  ("This section is a practical walkthrough…") so the shift reads as intentional.
