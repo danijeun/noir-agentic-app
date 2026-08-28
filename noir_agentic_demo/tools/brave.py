@@ -17,11 +17,29 @@ ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
 NEWS_ENDPOINT = "https://api.search.brave.com/res/v1/news/search"
 
 
+def _fixture_results() -> list[SearchResult] | None:
+    """Canned results from NOIR_SEARCH_FIXTURE, or None when unset.
+
+    Exists so the documentation-screenshot run (scripts/capture_ui.py) can walk
+    the whole search path — consent dialog, gate decisions, cited answer —
+    without a single packet leaving the host. It can only ever REMOVE egress,
+    never add any, and it is off unless the env var is set."""
+    path = os.environ.get("NOIR_SEARCH_FIXTURE", "")
+    if not path:
+        return None
+    import json
+    from pathlib import Path
+
+    return [SearchResult.model_validate(r) for r in json.loads(Path(path).read_text())]
+
+
 class BraveSearch:
     def __init__(self, api_key: str | None = None) -> None:
         self._key = api_key or os.environ.get("BRAVE_API_KEY", "")
 
     def search(self, query: str, count: int = 8) -> list[SearchResult]:
+        if (canned := _fixture_results()) is not None:
+            return canned[:count]
         # extra_snippets: up to 5 extra excerpts per result — far more context
         # from the SAME pinned endpoint (no new egress). Plan-gated on Brave's
         # side; absent on free tiers, in which case results just lack the field.

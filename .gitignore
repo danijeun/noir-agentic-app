@@ -9,3 +9,6 @@ web/node_modules/
 web/dist/
 .pytest_cache/
 web/tsconfig.tsbuildinfo
+
+# pristine screenshot captures (annotate_ui.py redraws from these locally)
+docs/images/raw/

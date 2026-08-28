@@ -87,3 +87,12 @@ dual-LLM data framing · `eval/` pilot tasks + LLM-judge · `api/` FastAPI bridg
 `web/` React + assistant-ui SPA · `demo/explainer.py` privacy-explainer copy ·
 `auth/` Google + host-local email/password identities · `api/guards.py` CSRF +
 rate-limit · `egress.py` socket allowlist (runtime + autouse in tests).
+
+## Report figures
+The technical report's "Using the Application" section is illustrated with scripted
+screenshots. Re-run these after any UI change, or the figures go stale:
+```bash
+~/.venvs/noir-demo/bin/python scripts/capture_ui.py   # offline: stub backend, temp stores
+~/.venvs/noir-demo/bin/python scripts/annotate_ui.py  # numbered call-outs, print sizing
+./docs/build_report.sh                                # pandoc + xelatex -> PDF
+```

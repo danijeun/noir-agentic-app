@@ -1,6 +1,8 @@
 # Plan — a "Using the Application" user guide section, with screenshots, for the technical report
 
-Status: proposal, not yet implemented.
+Status: IMPLEMENTED 2026-08-28. The section is live in `docs/technical-report.md`
+(section 7, "Using the Application", 12 figures) and the report builds to 24 pages.
+This file is kept as the design record; see §8 for what changed during the build.
 Target document: `docs/technical-report.md` → `docs/technical-report.pdf`.
 
 **Goal (stated by the user):** a section that teaches a reader how to actually *use* the
@@ -281,3 +283,42 @@ that was never walked through is a guess.
 - **Register drift.** The surrounding chapters are formal and third-person. The guide is
   deliberately not, and that contrast is correct — but it needs a one-line preamble
   ("This section is a practical walkthrough…") so the shift reads as intentional.
+
+---
+
+## 8. What changed during implementation
+
+The plan survived mostly intact. Five things were different in practice:
+
+1. **13 figures became 12.** The planned "landing page" figure was byte-identical to
+   the sign-in figure (an unauthenticated visit lands straight on sign-in, there is no
+   separate landing page), and the planned auto-search-toggle close-up was a single
+   unreadable 20px glyph. The toggle is covered instead by a numbered call-out on the
+   composer figure, where its neighbours give it context.
+2. **The stub had to be replaced, not scripted.** `StubClient` replays a *positional*
+   script, but several model calls happen per turn that the caller never sees — the mode
+   router's chit-chat classifier runs first and ate the first entry, so the loop received
+   the wrong reply and the consent dialog never appeared. New `model_client/scripted.py`
+   matches each reply against the request *content*, which is order-independent and
+   survives pipeline changes. Selected only when `NOIR_STUB_SCRIPT` is set.
+3. **Search needed an offline fixture.** Photographing the consent dialog and the gate
+   panel means walking the whole search path, which would have made a real Brave request.
+   `NOIR_SEARCH_FIXTURE` returns canned results with no HTTP at all. It can only remove
+   egress, never add it, and is off unless set.
+4. **Figure geometry had to be proportional.** Fixed-size call-out badges sized for a
+   2880px window completely covered the 40px icons they pointed at in the cropped
+   figures. `annotate_ui.py` now scales stroke, font, and badge to image width and places
+   each badge outside its box.
+5. **Float tuning was needed, as predicted.** The first build left a half-empty page 19.
+   Narrowing five figure widths packed it correctly at the same 24 pages.
+
+Total: 24 pages (was 14), 1.1 MB (was 70 KB) — well under the 4-6 MB the plan feared,
+because most figures are element crops rather than full windows.
+
+**Regenerating the figures after a UI change:**
+
+```bash
+~/.venvs/noir-demo/bin/python scripts/capture_ui.py   # re-shoot (--only N for one)
+~/.venvs/noir-demo/bin/python scripts/annotate_ui.py  # call-outs + print normalisation
+./docs/build_report.sh                                 # rebuild the PDF
+```

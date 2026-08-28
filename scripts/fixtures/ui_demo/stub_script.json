@@ -1,0 +1,32 @@
+[
+  {
+    "_comment": "Post-search synthesis: the observation is already in context, so match on a phrase only the search result carries.",
+    "when": "sihwa",
+    "reply": {
+      "content": "Tidal power remains a small contributor to global electricity supply. The two largest plants, Sihwa Lake in South Korea and La Rance in France, account for most of the installed capacity, and the world total sits in the region of half a gigawatt. That is a rounding error next to wind or solar, and the reason is cost rather than physics: tidal barrages need heavy marine civil engineering, and tidal stream turbines are still working through the durability problems that come with spending years underwater.\n\nWhat has changed recently is the shift of attention from barrages to tidal stream arrays, which are cheaper to install and far less disruptive to an estuary. Scotland's MeyGen array is the reference project for that approach.\n\nThe appeal is predictability. Unlike wind and solar, tides are known decades ahead, so tidal output can be scheduled rather than merely forecast.",
+      "finish_reason": "stop",
+      "reasoning": "The results give a capacity figure and the two familiar barrage projects. I should state the number, say plainly that it is small, and explain why rather than leaving a bare figure. The predictability point is the genuinely interesting part and belongs at the end.",
+      "usage": {"prompt_tokens": 2140, "completion_tokens": 188, "total_tokens": 2328}
+    }
+  },
+  {
+    "_comment": "Document-grounded turn: answered from the uploaded note, no search.",
+    "when": "attached note",
+    "reply": {
+      "content": "ANSWER: Yes. The uploaded note describes a two stage review. A necessity gate asks whether the question can be answered from stable knowledge the agent already holds, and a sensitivity gate scans the proposed query for personal detail before anything leaves the machine. Only a query that clears both is sent, and it is sent in the minimal form shown in the consent dialog.\n\nThe note is explicit that the second check is not advisory. A query carrying an identifier is rejected outright rather than rewritten and retried, because a rewrite is a guess.",
+      "finish_reason": "stop",
+      "reasoning": "This question is about the attached document rather than the open web. The retrieved excerpts cover both gates, so I can answer directly from the document and should not search.",
+      "usage": {"prompt_tokens": 1560, "completion_tokens": 104, "total_tokens": 1664}
+    }
+  },
+  {
+    "_comment": "First step of the tidal turn: request a search, which raises the consent dialog.",
+    "when": "tidal power",
+    "reply": {
+      "content": "```json\n{\"tool\": \"web_search\", \"query\": \"tidal power installed generation capacity 2026\", \"reason\": \"The question asks for a current figure, which changes year to year and is not stable knowledge.\", \"kind\": \"web\"}\n```",
+      "finish_reason": "stop",
+      "reasoning": "The user is asking how much electricity tidal power produces today. Installed capacity changes from year to year, so answering from memory risks quoting a stale number. This is a case for a web search rather than stable knowledge.\n\nThe query should stay minimal: the topic and the year, with nothing about who is asking or why.",
+      "usage": {"prompt_tokens": 820, "completion_tokens": 96, "total_tokens": 916}
+    }
+  }
+]

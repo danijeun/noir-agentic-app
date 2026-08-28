@@ -1,0 +1,28 @@
+[
+  {
+    "title": "Tidal power — global installed capacity",
+    "url": "https://example.org/tidal/capacity",
+    "snippet": "Worldwide installed tidal generating capacity remains on the order of half a gigawatt, dominated by two barrage schemes: Sihwa Lake in South Korea and La Rance in France.",
+    "extra_snippets": [
+      "Sihwa Lake is rated at 254 MW; La Rance at 240 MW.",
+      "Tidal contributes well under one tenth of one percent of global electricity."
+    ],
+    "age": "March 2026"
+  },
+  {
+    "title": "Tidal stream arrays: MeyGen and the shift away from barrages",
+    "url": "https://example.org/tidal/stream-arrays",
+    "snippet": "Attention has moved from estuary barrages to seabed-mounted tidal stream turbines, which are cheaper to install and far less disruptive to an estuary. Scotland's MeyGen array is the reference project.",
+    "extra_snippets": [
+      "Durability in a permanently submerged environment remains the main engineering constraint."
+    ],
+    "age": "January 2026"
+  },
+  {
+    "title": "Why predictable output matters to grid operators",
+    "url": "https://example.org/grid/predictability",
+    "snippet": "Unlike wind and solar, tides are known decades ahead, so tidal generation can be scheduled rather than forecast.",
+    "extra_snippets": [],
+    "age": "November 2025"
+  }
+]
