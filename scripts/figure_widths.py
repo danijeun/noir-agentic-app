@@ -28,6 +28,10 @@ BUDGETS = {
     # A sidebar is inherently narrow and tall; at the default budget it shrinks
     # to a width where its own labels stop being readable.
     "ui-09-sidebar.png": 0.42,
+    # The architecture diagram is the report's one full-page-class figure: its
+    # labels have to stay above 8pt in print, which sets the width, not the
+    # height budget.
+    "architecture.png": 0.75,
 }
 MAX_WIDTH_PCT = 100
 MIN_WIDTH_PCT = 25  # below this a screenshot is too small to read at all

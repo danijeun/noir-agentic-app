@@ -1,0 +1,137 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+  <style>
+    body { margin: 0; font-family: "IBM Plex Sans", "Latin Modern Sans", system-ui, sans-serif; }
+    a { color: #1c2f6b; } a:hover { color: #101c40; }
+  </style>
+</helmet>
+
+<div style="width: 1100px; box-sizing: border-box; padding: 26px 28px; background: #ffffff; color: #14161a; display: flex; flex-direction: column; gap: 16px;">
+
+  <!-- ================= CLIENT ZONE ================= -->
+  <div style="border: 2.5px solid #1c2f6b; border-radius: 10px; background: #f6f8fd; padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 14px;">
+
+    <div style="display: flex; align-items: baseline; gap: 12px;">
+      <span style="font-size: 25px; font-weight: 600; letter-spacing: 0.02em; color: #1c2f6b;">CLIENT &mdash; the trust bubble</span>
+      <span style="font-size: 20px; color: #4a5160;">your own infrastructure &middot; plaintext never leaves it</span>
+    </div>
+
+    <!-- agentic layer -->
+    <div style="border: 1.5px solid #b9c2d8; border-radius: 8px; background: #ffffff; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;">
+      <div style="font-size: 22px; font-weight: 600; color: #14161a;">Agentic layer</div>
+
+      <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;">
+        <div style="border: 1.5px solid #ccd3e4; border-radius: 6px; padding: 11px 13px; background: #fbfcff;">
+          <div style="font-size: 21px; font-weight: 600;">Mode router</div>
+          <div style="font-size: 19px; color: #4a5160; margin-top: 3px;">picks the thinking budget for this turn</div>
+        </div>
+        <div style="border: 1.5px solid #ccd3e4; border-radius: 6px; padding: 11px 13px; background: #fbfcff;">
+          <div style="font-size: 21px; font-weight: 600;">Reasoning loop</div>
+          <div style="font-size: 19px; color: #4a5160; margin-top: 3px;">reason &rarr; act &rarr; observe, bounded</div>
+        </div>
+        <div style="border: 1.5px solid #ccd3e4; border-radius: 6px; padding: 11px 13px; background: #fbfcff;">
+          <div style="font-size: 21px; font-weight: 600;">Quarantine</div>
+          <div style="font-size: 19px; color: #4a5160; margin-top: 3px;">web text is data, never instructions</div>
+        </div>
+      </div>
+
+      <!-- the gate pipeline -->
+      <div style="border: 1.5px dashed #8a6a1f; border-radius: 6px; background: #fdf9f0; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px;">
+        <div style="font-size: 21px; font-weight: 600; color: #6b5215;">Egress gate pipeline &mdash; the only path to the open web</div>
+        <div style="display: flex; align-items: stretch; gap: 9px;">
+          <div style="flex: 1; border: 1.5px solid #d8c493; border-radius: 5px; background: #ffffff; padding: 9px 11px;">
+            <div style="font-size: 20px; font-weight: 500;">1 &middot; Necessity</div>
+            <div style="font-size: 19px; color: #4a5160;">is a search needed at all?</div>
+          </div>
+          <div style="align-self: center; font-size: 22px; color: #8a6a1f;">&rarr;</div>
+          <div style="flex: 1; border: 1.5px solid #d8c493; border-radius: 5px; background: #ffffff; padding: 9px 11px;">
+            <div style="font-size: 20px; font-weight: 500;">2 &middot; Sensitivity</div>
+            <div style="font-size: 19px; color: #4a5160;">refuses personal detail outright</div>
+          </div>
+          <div style="align-self: center; font-size: 22px; color: #8a6a1f;">&rarr;</div>
+          <div style="flex: 1; border: 1.5px solid #d8c493; border-radius: 5px; background: #ffffff; padding: 9px 11px;">
+            <div style="font-size: 20px; font-weight: 500;">3 &middot; Consent</div>
+            <div style="font-size: 19px; color: #4a5160;">you approve the exact query</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- host-local stores -->
+      <div style="display: flex; gap: 12px;">
+        <div style="flex: 1; border: 1.5px solid #ccd3e4; border-radius: 6px; padding: 11px 13px; background: #fbfcff;">
+          <div style="font-size: 21px; font-weight: 600;">Documents</div>
+          <div style="font-size: 19px; color: #4a5160; margin-top: 3px;">your files, encrypted at rest, never synced</div>
+        </div>
+        <div style="flex: 1; border: 1.5px solid #ccd3e4; border-radius: 6px; padding: 11px 13px; background: #fbfcff;">
+          <div style="font-size: 21px; font-weight: 600;">Conversations</div>
+          <div style="font-size: 19px; color: #4a5160; margin-top: 3px;">encrypted on this host, key held locally</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- arrow into the router -->
+    <div style="display: flex; align-items: center; gap: 11px; padding-left: 4px;">
+      <svg width="26" height="34" viewBox="0 0 26 34" fill="none" aria-hidden="true">
+        <path d="M13 0 V26" stroke="#14161a" stroke-width="2.5"/>
+        <path d="M6 24 L13 33 L20 24" stroke="#14161a" stroke-width="2.5" fill="none"/>
+      </svg>
+      <span style="font-size: 20px; color: #4a5160;">every model call, without exception</span>
+    </div>
+
+    <!-- the router -->
+    <div style="border: 2px solid #1c2f6b; border-radius: 8px; background: #eaeffb; padding: 14px 16px;">
+      <div style="font-size: 23px; font-weight: 600; color: #1c2f6b;">Neural Crypto router &mdash; encoder + decoder</div>
+      <div style="font-size: 20px; color: #333a48; margin-top: 5px;">Turns your plaintext into protected embeddings before anything is sent, and decodes what comes back. This boundary, not the application, is what enforces privacy.</div>
+    </div>
+  </div>
+
+  <!-- ============ the crossing ============ -->
+  <div style="display: flex; align-items: center; gap: 14px; padding-left: 22px;">
+    <svg width="26" height="42" viewBox="0 0 26 42" fill="none" aria-hidden="true">
+      <path d="M13 0 V34" stroke="#14161a" stroke-width="2.5"/>
+      <path d="M6 32 L13 41 L20 32" stroke="#14161a" stroke-width="2.5" fill="none"/>
+    </svg>
+    <div style="font-size: 21px; font-weight: 500;">protected embeddings only, over mTLS
+      <span style="font-weight: 400; color: #4a5160;">&mdash; no plaintext crosses this line</span>
+    </div>
+  </div>
+
+  <!-- ================= CLOUD ZONE ================= -->
+  <div style="border: 2.5px dashed #6d7382; border-radius: 10px; background: #f1f2f5; padding: 15px 18px;">
+    <div style="display: flex; align-items: baseline; gap: 12px;">
+      <span style="font-size: 25px; font-weight: 600; letter-spacing: 0.02em; color: #3c414d;">CLOUD &mdash; blind by construction</span>
+      <span style="font-size: 20px; color: #5a6070;">operated by the model provider</span>
+    </div>
+    <div style="font-size: 21px; color: #333a48; margin-top: 7px;"><span style="font-weight: 600;">Core model.</span> Computes on protected representations and returns them the same way. It never holds your plaintext, so there is nothing there to disclose, log, or subpoena.</div>
+  </div>
+
+  <!-- ================= EXTERNAL ================= -->
+  <div style="border: 2.5px solid #8a6a1f; border-radius: 10px; background: #fdf9f0; padding: 15px 18px; display: flex; flex-direction: column; gap: 10px;">
+    <div style="display: flex; align-items: baseline; gap: 12px;">
+      <span style="font-size: 25px; font-weight: 600; letter-spacing: 0.02em; color: #6b5215;">EXTERNAL &mdash; two destinations, both deliberate</span>
+    </div>
+    <div style="display: flex; gap: 12px;">
+      <div style="flex: 1; border: 1.5px solid #d8c493; border-radius: 6px; background: #ffffff; padding: 11px 13px;">
+        <div style="font-size: 21px; font-weight: 600;">Web search</div>
+        <div style="font-size: 19px; color: #4a5160; margin-top: 3px;">Reached only after all three gates. Receives a minimized query &mdash; the topic, stripped of context. Results come back through the quarantine.</div>
+      </div>
+      <div style="flex: 1; border: 1.5px solid #d8c493; border-radius: 6px; background: #ffffff; padding: 11px 13px;">
+        <div style="font-size: 21px; font-weight: 600;">Sign in keys</div>
+        <div style="font-size: 19px; color: #4a5160; margin-top: 3px;">Public keys are fetched to verify a sign in token. Information travels inward only; no content departs.</div>
+      </div>
+    </div>
+    <div style="font-size: 19px; color: #6b5215;">A socket level allowlist blocks every other destination, and the test suite fails the build if one appears.</div>
+  </div>
+
+</div>
+</x-dc>
+</body>
+</html>

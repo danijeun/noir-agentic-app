@@ -15,3 +15,6 @@ docs/images/raw/
 
 # intermediate LaTeX build output
 docs/build/
+
+design/.render.html
+design/.m.html

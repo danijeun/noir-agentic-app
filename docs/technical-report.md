@@ -104,24 +104,7 @@ The project operates under a small set of rules that function as invariants rath
 
 The architecture keeps three zones structurally separate. The client zone, the trust bubble on customer infrastructure, contains the router and the entire agentic layer: the loop, the mode router, the gates, the quarantine, the document store, and the conversation store. The cloud zone contains the core, which is blind by design and reachable only from the router. The external zone contains exactly one deliberate destination, the Brave search endpoint, reached only through the gate pipeline.
 
-```
-+---------------- CLIENT: trust bubble (customer infrastructure) --------------+
-|                                                                              |
-|   Agentic layer:  mode router -> reasoning loop -> gates -> quarantine       |
-|                   document store, encrypted conversation store               |
-|                                  |                                           |
-|                                  v   (every model call)                      |
-|   Neural Crypto ROUTER  (encoder + decoder)                                  |
-|       encodes plaintext into protected embeddings                            |
-+----------------------------------|-------------------------------------------+
-                                   |  protected embeddings only, over mTLS
-                                   v
-+---------------- CLOUD: blind (OppyAI managed) -------------------------------+
-|   CORE: computes on protected representations, never sees plaintext          |
-+------------------------------------------------------------------------------+
-
-    EXTERNAL: Brave Search, the single deliberate and gated egress.
-```
+![The three zones. Everything inside the client boundary runs on your own infrastructure; only protected embeddings cross into the cloud, and the open web is reachable only through the three gates.](images/architecture.png){width=100%}
 
 ## Component Map
 
