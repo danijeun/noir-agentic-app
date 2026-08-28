@@ -32,10 +32,12 @@ header-includes:
   - \floatplacement{figure}{!ht}
   - \usepackage[export]{adjustbox}
   - \usepackage{titlesec}
-  - \titlespacing*{\section}{0pt}{12pt plus 2pt minus 2pt}{6pt}
-  - \titlespacing*{\subsection}{0pt}{9pt plus 2pt minus 2pt}{4pt}
-  - \setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
-  - \setlength{\intextsep}{10pt plus 2pt minus 2pt}
+  - \titlespacing*{\section}{0pt}{26pt plus 6pt minus 3pt}{12pt}
+  - \titlespacing*{\subsection}{0pt}{18pt plus 4pt minus 2pt}{7pt}
+  - \setlength{\textfloatsep}{22pt plus 4pt minus 3pt}
+  - \setlength{\intextsep}{20pt plus 4pt minus 3pt}
+  - \setlength{\abovecaptionskip}{8pt}
+  - \setlength{\belowcaptionskip}{14pt}
   - \usepackage{etoolbox}
   - \usepackage{titling}
   - \pretitle{\begin{center}\vspace*{\fill}\begin{minipage}{0.78\textwidth}\centering\LARGE\sffamily\bfseries}
