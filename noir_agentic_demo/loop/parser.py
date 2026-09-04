@@ -41,8 +41,44 @@ _ANSWER_RE = re.compile(
 _CODE_SEGMENT_RE = re.compile(r"```[\s\S]*?(?:```|$)|`[^`\n]*`")
 
 
+# Longest plausible marker with all its decoration (`   ### **ANSWER** : **`).
+# Past this many characters, accumulated text can no longer BE a marker.
+_MARKER_MAX_LEN = 24
+_MARKER_DECORATION_RE = re.compile(r"[ \t#>*_]")
+
+
 class ParseFailure(ValueError):
     pass
+
+
+def strip_answer_prefix(text: str) -> str:
+    """Drop a LEADING `ANSWER:` marker from text that is already the answer.
+
+    The non-ReAct paths (synthesis, converse) get the whole model output as the
+    answer, so there is no marker to find — but the model still copies one from
+    context (the ReAct system prompt few-shots and the tool observations both
+    spell `ANSWER:` out, so a post-search synthesis sees the token 7 times, and a
+    single "No ANSWER: prefix" instruction loses to that). Strip only at the
+    START: an `ANSWER:` occurring mid-answer is content, and `_extract_answer`'s
+    "take everything after the marker" would truncate it."""
+    lead = text.lstrip()
+    m = _ANSWER_RE.match(lead)
+    return lead[m.end() :].lstrip() if m else text
+
+
+def answer_prefix_pending(text: str) -> bool:
+    """True while `text` could still be growing INTO a leading marker.
+
+    Only used by the streaming sink. Without it, the partial delta `"ANS"` looks
+    marker-free and gets emitted, and then the completed `"ANSWER: hi"` strips to
+    a SHORTER string than was already emitted — which the sink's monotonic
+    len-check turns into a silently truncated answer. Holding back the first few
+    characters until the question is settled costs one delta and never loses
+    text: emission still starts from index 0."""
+    if len(text) > _MARKER_MAX_LEN or _ANSWER_RE.match(text):
+        return False
+    skeleton = _MARKER_DECORATION_RE.sub("", text)[:7]
+    return bool(skeleton) and "ANSWER:".startswith(skeleton)
 
 
 def _first_balanced_object(text: str) -> str | None:

@@ -350,3 +350,84 @@ def test_bridge_ndjson_lines_are_valid_json(api):
         f"/api/conversations/{final[0]['conversation_id']}",
         headers={"origin": "http://localhost:8000"},
     )
+
+
+# --- leaked ANSWER: prefix on the non-ReAct paths -------------------------
+# The synthesis and converse steps stream their WHOLE output as the answer, so
+# the sink's marker strip used to be skipped for them (`react=False`). But the
+# model copies the marker out of context anyway: a post-search synthesis call
+# inherits the ReAct system prompt + tool observations, which spell `ANSWER:`
+# out seven times, and one "No ANSWER: prefix" clause does not reliably win.
+# The marker then reached the user in the live stream AND in the persisted
+# answer. These pin all three paths (react=True included, for contrast).
+
+_LEAKED = ["ANSWER: ", "**ANSWER:** ", "### ANSWER:\n", "  ANSWER : "]
+
+
+@pytest.mark.parametrize("marker", _LEAKED)
+def test_synthesis_never_leaks_answer_marker(marker: str):
+    body = "NVDA closed at **$142.31** (reuters.com)."
+    stub = StubClient(script=[TOOL_BLOCK, f"{marker}{body}"])
+    tokens: list[str] = []
+    result = LoopController(
+        stub,
+        tools={"web_search": lambda tc, task: "[QUARANTINED] facts [END]"},
+        config=LoopConfig(stream_answer_after_search=True, native_tools=False),
+    ).run("what did nvda close at", mode="search", on_token=tokens.append)
+    assert result.answer == body
+    assert "ANSWER" not in "".join(tokens)
+
+
+@pytest.mark.parametrize("marker", _LEAKED)
+def test_converse_never_leaks_answer_marker(marker: str):
+    body = "Thanks, glad it helped!"
+    stub = StubClient(script=[f"{marker}{body}"])
+    tokens: list[str] = []
+    result = LoopController(stub, config=LoopConfig(native_tools=False)).run(
+        "thanks!", mode="converse", on_token=tokens.append
+    )
+    assert result.answer == body
+    assert "ANSWER" not in "".join(tokens)
+
+
+@pytest.mark.parametrize("chunk", CHUNK_SIZES)
+def test_converse_stream_survives_marker_split_across_deltas(chunk: int):
+    # The reason `answer_prefix_pending` exists: mid-stream, the partial delta
+    # "ANS" carries no marker and would be emitted as content, and then the
+    # completed "ANSWER: hi" strips to something SHORTER than what was already
+    # emitted — which the sink's monotonic length check turns into a silently
+    # truncated answer. Emission must hold back until the question is settled.
+    body = "Glad to hear it, and happy to keep going."
+    stub = ChunkyStub(script=[f"ANSWER: {body}"], chunk=chunk)
+    tokens: list[str] = []
+    result = LoopController(stub, config=LoopConfig(native_tools=False)).run(
+        "thanks!", mode="converse", on_token=tokens.append
+    )
+    assert result.answer == body
+    assert "".join(tokens) == body, chunk
+
+
+@pytest.mark.parametrize("chunk", CHUNK_SIZES)
+def test_converse_answer_starting_like_the_marker_is_not_eaten(chunk: int):
+    # The hold-back must release intact for an answer whose opening characters
+    # merely LOOK like a marker forming ("A", "AN", "ANSW"...).
+    body = "ANSI escape codes are how terminals do color."
+    stub = ChunkyStub(script=[body], chunk=chunk)
+    tokens: list[str] = []
+    result = LoopController(stub, config=LoopConfig(native_tools=False)).run(
+        "what is ANSI?", mode="converse", on_token=tokens.append
+    )
+    assert result.answer == body
+    assert "".join(tokens) == body, chunk
+
+
+def test_mid_answer_answer_token_is_content_not_a_marker():
+    # Only a LEADING marker is protocol. An answer that discusses the token
+    # keeps it — `_extract_answer`'s "everything after the marker" would have
+    # truncated this to the tail.
+    body = 'The loop terminates when the model writes ANSWER: at line start.'
+    stub = StubClient(script=[body])
+    result = LoopController(stub, config=LoopConfig(native_tools=False)).run(
+        "how does the loop end?", mode="converse"
+    )
+    assert result.answer == body

@@ -1,10 +1,14 @@
 """Host-local, Fernet-encrypted project store.
 
-A project is a ChatGPT-style container: a name, optional custom instructions
-(folded into the system prompt for every chat in the project), and a shared set
-of files. Each project's metadata is one encrypted file; its files live in a
-per-project EncryptedFileStore. All host-local, encrypted at rest, never synced
+A project is a ChatGPT-style container: a name and a shared set of files. Each
+project's metadata is one encrypted file; its files live in a per-project
+EncryptedFileStore. All host-local, encrypted at rest, never synced
 (CLAUDE.md §2.3).
+
+Note: projects created before 2026-08-12 also carried a free-text `instructions`
+field folded into the system prompt. That feature was removed; Pydantic ignores
+the leftover key, so old metadata still loads and the value is dropped on the
+next write.
 
 Conversations reference a project by id (ConversationMeta.project_id); this store
 owns only the project metadata + files, not the conversations themselves."""
@@ -18,14 +22,12 @@ from pydantic import BaseModel
 
 from noir_agentic_demo.documents.file_store import EncryptedFileStore
 
-INSTRUCTIONS_MAX = 4_000
 NAME_MAX = 120
 
 
 class ProjectMeta(BaseModel):
     id: str
     name: str
-    instructions: str = ""
     created: float
     updated: float
 
@@ -46,12 +48,11 @@ class ProjectStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(Fernet(self._key).encrypt(meta.model_dump_json().encode()))
 
-    def create(self, name: str, instructions: str = "") -> ProjectMeta:
+    def create(self, name: str) -> ProjectMeta:
         now = time.time()
         meta = ProjectMeta(
             id=uuid.uuid4().hex,
             name=name[:NAME_MAX] or "Untitled project",
-            instructions=instructions[:INSTRUCTIONS_MAX],
             created=now,
             updated=now,
         )
@@ -80,16 +81,12 @@ class ProjectStore:
         ]
         return sorted(metas, key=lambda m: m.updated, reverse=True)
 
-    def update(
-        self, project_id: str, name: str | None = None, instructions: str | None = None
-    ) -> ProjectMeta:
+    def update(self, project_id: str, name: str | None = None) -> ProjectMeta:
         meta = self.get(project_id)
         if meta is None:
             raise FileNotFoundError(f"no project {project_id}")
         if name is not None:
             meta.name = name[:NAME_MAX] or meta.name
-        if instructions is not None:
-            meta.instructions = instructions[:INSTRUCTIONS_MAX]
         meta.updated = time.time()
         self._write_meta(meta)
         return meta

@@ -75,7 +75,7 @@ Conclusions:
   itself can't start until synthesis begins (~16s in) — inherent to searching,
   already mitigated by the phase labels + live Thinking panel.
 - **Remaining lump suspects, in order:** (1) the AWS/proxied deployment —
-  the box (54.144.247.172:8000) was UNREACHABLE during this run, so untested;
+  the box (<aws-demo-host>:8000) was UNREACHABLE during this run, so untested;
   Phase 1 headers + proxy config remain the prime fix there. (2) The
   `synthesize_answer` polish path (Phase 2a) for short tool-based answers.
   (3) Browser-side rendering, if the user's lump is observed locally —

@@ -149,6 +149,10 @@ class Runner:
                 native_tools=os.environ.get("NOIR_NATIVE_TOOLS", "0") == "1",
                 stream_answer_after_search=True,
                 low_effort_decision=True,
+                # Refusal guard (F4, docs/answer-quality-plan.md): never ship
+                # "the information could not be determined" when sources were
+                # actually retrieved. One extra synthesis call, failure path only.
+                refusal_retry=True,
                 # Opt-in (default OFF): compact answers for schedule-shaped
                 # queries (weekly hours, timetables) — trades enumerate-every-day
                 # completeness for a much shorter, faster synthesis. Facts are
@@ -200,9 +204,9 @@ class Runner:
         on_token: "Callable[[str], None] | None" = None,
         on_consent: "Callable | None" = None,
         mode: "str | None" = None,
-        extra_system: "str | None" = None,
         on_reasoning: "Callable[[int, str], None] | None" = None,
         on_phase: "Callable[[int, str], None] | None" = None,
+        attached_files: "list[str] | None" = None,
     ) -> EpisodeReport:
         t0 = time.monotonic()
         # Per-episode, per-thread audit log: isolates this episode's gate
@@ -217,16 +221,21 @@ class Runner:
         # Manual UI overrides ("chat" = no egress, "search" = force search) are
         # honored directly; "auto" (the default) and anything else fall through to
         # the agentic layer's classifier, which only splits off chitchat. A turn
-        # with uploaded files is never chitchat — the converse path can't see
-        # documents — so skip the classifier (and its LLM chitchat call) outright.
-        has_docs = documents is not None and bool(documents.documents)
+        # the user ATTACHED FILES TO is never chitchat — the converse path can't
+        # see documents — so skip the classifier (and its LLM chitchat call)
+        # outright. Merely HAVING older files in the conversation is not enough:
+        # forcing every such turn to "auto" was part of what dragged ordinary
+        # chat into the document path (docs/document-context-plan.md). The
+        # controller still upgrades converse -> auto when its own salience check
+        # says the turn is about the files.
         if mode not in ("chat", "search"):
-            mode = "auto" if has_docs else self.mode_router.classify(task)
+            mode = "auto" if attached_files else self.mode_router.classify(task)
         try:
             result = self.controller.run(
                 task, history=history, documents=documents, on_step=on_step,
-                mode=mode, on_token=on_token, extra_system=extra_system,
+                mode=mode, on_token=on_token,
                 on_reasoning=on_reasoning, on_phase=on_phase,
+                attached_files=attached_files,
             )
         finally:
             self.search_tool.set_consent(None)

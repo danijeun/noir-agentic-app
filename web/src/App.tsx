@@ -14,7 +14,6 @@ import { ThreadList } from "./components/assistant-ui/thread-list";
 import { ConversationSearchResults } from "./components/ConversationSearchResults";
 import { AuthScreen } from "./components/auth/AuthScreen";
 import { AccountDialog } from "./components/auth/AccountDialog";
-import { ChatFilesBar } from "./components/ChatFilesBar";
 import { ProjectsSidebar } from "./components/ProjectsSidebar";
 import { ProjectOverview } from "./components/ProjectOverview";
 import { ConsentDialog } from "./components/ConsentDialog";
@@ -89,7 +88,7 @@ function AuthedApp({ user }: { user: Me | null }) {
   const [docRefresh, setDocRefresh] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   // Active project scope (null = Home / unfiled chats). Drives the conversation
-  // list, where new chats are filed, and which shared files/instructions apply.
+  // list, where new chats are filed, and which shared files apply.
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectRefresh, setProjectRefresh] = useState(0);
   // Which surface fills the main pane: an open/blank chat, or the selected
@@ -99,7 +98,7 @@ function AuthedApp({ user }: { user: Me | null }) {
   // Whether the sidebar "Chats" folder (unfiled conversations) is expanded.
   const [chatsOpen, setChatsOpen] = useState(true);
   // onActivity fires after a chat turn or a document ingest; bump the refresh
-  // key so the open files surface (chat bar / project page) reflects new uploads.
+  // key so the open files surface (project page / sidebar) reflects new uploads.
   const {
     runtime,
     activeThreadId,
@@ -107,6 +106,8 @@ function AuthedApp({ user }: { user: Me | null }) {
     newThread,
     refreshThreads,
     pendingConsent,
+    consentBusy,
+    consentError,
     onConsentSubmit,
     onConsentCancel,
     autoConsent,
@@ -303,18 +304,21 @@ function AuthedApp({ user }: { user: Me | null }) {
                   selectProject(null);
                   setProjectRefresh((k) => k + 1);
                 }}
-                onChanged={() => setProjectRefresh((k) => k + 1)}
               />
             ) : (
-              <>
-                <ChatFilesBar convId={activeThreadId} refreshKey={docRefresh} />
-                <Thread />
-              </>
+              // Files attached to a chat are not summarised in a header strip:
+              // they stay with the turn that added them (MessageFileChips in
+              // thread.tsx), so scrolling the history is how you see them.
+              // Shared/project files live on the project page, which keeps the
+              // two scopes visually distinct.
+              <Thread />
             )}
           </main>
         </div>
         <ConsentDialog
           pending={pendingConsent}
+          busy={consentBusy}
+          error={consentError}
           onSubmit={(query, auto) => void onConsentSubmit(query, auto)}
           onCancel={() => void onConsentCancel()}
         />

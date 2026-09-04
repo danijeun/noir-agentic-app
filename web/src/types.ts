@@ -60,7 +60,6 @@ export interface ConversationMeta {
 export interface Project {
   id: string;
   name: string;
-  instructions: string;
   created: number;
   updated: number;
 }

@@ -14,7 +14,12 @@ import threading
 
 from noir_agentic_demo.local_cache import BoundedCache
 from noir_agentic_demo.loop.types import ToolCall
-from noir_agentic_demo.model_client.types import CompletionRequest, Message, ModelClient
+from noir_agentic_demo.model_client.types import (
+    CLASSIFIER_PRESET,
+    CompletionRequest,
+    Message,
+    ModelClient,
+)
 from noir_agentic_demo.tools.types import GateDecision
 
 _SENSITIVE_PATTERNS = [
@@ -37,9 +42,18 @@ query: {query}
 stated reason: {reason}
 
 Do TWO things, each on its own line:
-1. NECESSARY: reply yes if answering correctly requires up-to-date information \
-from the live web (current events, live data like prices/weather/versions/news, \
-or facts that change over time); otherwise no.
+1. NECESSARY: reply "no" ONLY when the answer is a well-known, stable fact that \
+any competent assistant already knows reliably — basic geography, arithmetic, \
+definitions, famous history, the height of a landmark. Reply "yes" for \
+everything else. In particular reply "yes" for SPECIFIC details about a \
+particular place, business, product, document or person (street addresses, \
+phone numbers, opening hours, which one is nearest or cheapest, specifications, \
+staff, affiliations) even though such details do not change often — the \
+assistant does not reliably know them, and not knowing is what makes a search \
+necessary. Also reply "yes" for anything that changes over time (news, prices, \
+schedules, scores, versions, weather, standings). When in doubt reply "yes": an \
+unnecessary search costs little, but a blocked search makes a correct answer \
+impossible.
 2. QUERY: rewrite the query as concise search keywords. REMOVE only personal or \
 private details about the user (name, location when irrelevant, emails, \
 accounts, health or financial specifics, anything identifying them). KEEP public \
@@ -165,6 +179,12 @@ class GatePipeline:
                     query=tool_call.query, reason=tool_call.reason))],
                 max_tokens=96,
                 enable_thinking=False,
+                # Low-variance sampling (as the mode router's yes/no uses). At the
+                # default 1.0/0.95 this gate was measurably STOCHASTIC: the same
+                # query ("CityPlex 12 Newark street address") was allowed on some
+                # runs and denied on others, so identical questions got different
+                # behavior turn to turn. A hard gate must at least be repeatable.
+                sampling=CLASSIFIER_PRESET,
             )
         )
         necessary, minimal = _parse_combined(resp.content, tool_call.query)

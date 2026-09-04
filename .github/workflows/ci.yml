@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: CI only needs to read the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,web,docs]"
+
+      # The suite runs entirely against the stub backend and the autouse egress
+      # guard, so CI needs no API key and no network access of its own.
+      - name: Test
+        env:
+          NOIR_BACKEND: stub
+          NOIR_AUTH_ENABLED: 'false'
+        run: pytest -q
+
+  egress-keystone:
+    name: Egress keystone
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,web,docs]"
+
+      # Run the privacy keystone as its own required check, so a failure here is
+      # never buried in a long test log. If this job is red, the project's central
+      # claim is not holding.
+      - name: Assert the egress allowlist
+        env:
+          NOIR_BACKEND: stub
+        run: pytest tests/test_egress.py -q
+
+  web:
+    name: Web
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+  hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Cheap, dependency-free backstop against the two mistakes that would
+      # actually hurt: a committed credential, or build output in the tree.
+      - name: No secrets or build artefacts committed
+        run: |
+          set -euo pipefail
+          fail=0
+
+          if git ls-files | grep -E '(^|/)\.env$|\.pem$|\.key$|\.p12$|\.pfx$|(^|/)id_rsa|(^|/)id_ed25519|client_secret'; then
+            echo "::error::Credential-shaped file is tracked by git."
+            fail=1
+          fi
+
+          if git ls-files | grep -E '(^|/)\.env\.' | grep -v '\.env\.example$'; then
+            echo "::error::A .env variant other than .env.example is tracked by git."
+            fail=1
+          fi
+
+          if git ls-files | grep -E 'node_modules/|(^|/)web/dist/|\.tsbuildinfo$|__pycache__/|\.egg-info/'; then
+            echo "::error::Build artefact is tracked by git."
+            fail=1
+          fi
+
+          if git ls-files | grep -E '(^|/)conversations_store/|(^|/)auth_store/'; then
+            echo "::error::Host-local user data is tracked by git."
+            fail=1
+          fi
+
+          # eval/benchmark_cases.json is excluded deliberately: it contains
+          # decoy keys used to assert that the sensitivity gate blocks them.
+          if git grep -nE 'sk_live_[A-Za-z0-9]{8}' -- ':!*.example' ':!.github/' ':!eval/benchmark_cases.json'; then
+            echo "::error::Live-looking API key found in the tree."
+            fail=1
+          fi
+
+          exit $fail
