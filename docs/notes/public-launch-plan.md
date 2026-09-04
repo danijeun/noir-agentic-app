@@ -186,7 +186,7 @@ triggers real obligations:
 ## 7. Secrets hygiene — act before any publish (found in the tree today)
 
 - **A live OpenSSH private key is sitting in plaintext at `/mnt/c/Users/Usuario/noir/
-  oppyai_aws`** (the AWS box key). It is *outside* the git repo (the repo root is
+  <ssh-key>`** (the AWS box key). It is *outside* the git repo (the repo root is
   `noir-agentic-demo/`, so it isn't committed) — but it is unencrypted on disk. **Rotate
   it and move it to a secret store / `~/.ssh` with `600` perms.** Never let it near the
   repo or an image.
